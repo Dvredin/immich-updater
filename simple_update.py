@@ -1,7 +1,8 @@
-"""Single-stack updates: logical DB/config backup; no rehearsal or automatic downgrade.
+"""Switch one stack to a release that already passed its trial, or put the old one back.
 
-After target startup may have migrated the DB, failed/interrupted updates require
-owner intervention. Never restore an old DB over newly admitted user uploads.
+The new release first runs with its ports closed. Until they open nobody can have
+uploaded anything, so a failure restores the previous database files and images.
+After they open the old database is never restored over possible new uploads.
 """
 
 from __future__ import annotations
@@ -11,17 +12,27 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
+import threading
+import time
 import traceback
 import uuid
 from pathlib import Path
 from typing import Any
 
 from compose_runtime import Compose, UpdaterError, run, compose_bytes
-from transaction import atomic_bytes, private_root, running_pinned, state_save
+from transaction import (
+    atomic_bytes,
+    private_root,
+    require_data_preserved,
+    running_pinned,
+    state_save,
+)
 from risk_checks import log, version
+import trial
 
-PROFILE = "single-stack-v1"
+PROFILE = "trial-rollback-v2"
 JOURNAL = "simple-update.json"
 APPLICATION_MARKER = ".immich-updater-interrupted.json"
 MIB = 1024 * 1024
@@ -29,6 +40,10 @@ MIB = 1024 * 1024
 
 class NeedsAttention(UpdaterError):
     pass
+
+
+class RolledBack(UpdaterError):
+    """The switch failed and the previous release is running again."""
 
 
 def failure_details(error, stage="unknown"):
@@ -57,6 +72,8 @@ def failure_details(error, stage="unknown"):
             "compose_down",
             "database_dump",
             "database_archive_check",
+            "database_copy",
+            "compose_rm",
         }
         if data.get("operation") in allowed:
             result["operation"] = data["operation"]
@@ -77,7 +94,7 @@ def failure_details(error, stage="unknown"):
             "immich_updater.py",
             "simple_update.py",
             "transaction.py",
-            "rehearsal.py",
+            "trial.py",
         }:
             result["source"] = {
                 "module": Path(frame.filename).name,
@@ -85,6 +102,9 @@ def failure_details(error, stage="unknown"):
                 "function": frame.name,
             }
             break
+    reason = getattr(error, "reason", None)
+    if isinstance(reason, str) and re.fullmatch(r"[a-z_]{1,60}", reason):
+        result["reason_code"] = reason
     boundary = getattr(error, "mutation_started", None)
     if type(boundary) is bool:
         result["mutation_started"] = boundary
@@ -120,53 +140,54 @@ def verify_mounts(config, name, item):
         if not target or target in actual:
             raise UpdaterError("Ambiguous actual data mount.")
         actual[target] = (kind, identity, mount.get("RW"))
-    if actual != expected:
-        # Older stock Redis images declare VOLUME /data. Docker creates that
-        # volume even when Compose declares none; pin its existing identity,
-        # rather than ignoring it or letting a new image replace it.
-        if (
-            name != "redis"
-            or "/data" in expected
-            or set(actual) - set(expected) != {"/data"}
-            or any(actual.get(target) != value for target, value in expected.items())
-        ):
-            raise UpdaterError(
-                "Actual runtime data mounts differ from configuration; source unchanged."
-            )
-        kind, identity, writable = actual["/data"]
-        image = item.get("Image", "")
+    if any(actual.get(target) != value for target, value in expected.items()):
+        raise UpdaterError(
+            "Actual runtime data mounts differ from configuration; source unchanged."
+        )
+    extra = sorted(set(actual) - set(expected))
+    if not extra:
+        return config
+    # Images may declare VOLUMEs Compose does not mention. Docker creates them
+    # anonymously; prove that origin, then pin the existing one by name.
+    image = item.get("Image", "")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+        raise UpdaterError("Implicit volume lacks supported runtime provenance.")
+    metadata = json.loads(run(["docker", "image", "inspect", image], timeout=30))
+    volumes = (
+        (metadata[0].get("Config", {}).get("Volumes") or {})
+        if len(metadata) == 1
+        else {}
+    )
+    result = copy.deepcopy(config)
+    for target in extra:
+        kind, identity, writable = actual[target]
         if (
             kind != "volume"
             or writable is not True
             or not isinstance(identity, str)
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", identity)
-            or not re.fullmatch(r"sha256:[0-9a-f]{64}", image)
+            or not isinstance(volumes, dict)
+            or target not in volumes
         ):
-            raise UpdaterError(
-                "Implicit Redis volume lacks supported runtime provenance."
-            )
-        metadata = json.loads(run(["docker", "image", "inspect", image], timeout=30))
-        volumes = (
-            (metadata[0].get("Config", {}).get("Volumes") or {})
-            if len(metadata) == 1
-            else {}
-        )
-        if not isinstance(volumes, dict) or "/data" not in volumes:
-            raise UpdaterError(
-                "Undeclared Redis mount is not declared by its running image."
-            )
-        logical = "immich-updater-redis-data"
+            raise UpdaterError("Undeclared mount is not declared by its running image.")
+        if name == "database" and any(
+            Path(target) in Path(known).parents for known in expected
+        ):
+            # PostgreSQL 18+ images declare the parent of the mounted data folder.
+            # It holds no cluster: the data folder itself is mounted inside it.
+            continue
+        if name in ("database", "immich-server"):
+            raise UpdaterError("Application data is in an unnamed volume.")
+        logical = "immich-updater-" + name + target.replace("/", "-")
         if logical in config.get("volumes", {}):
             raise UpdaterError(
-                "Reserved Redis volume declaration conflicts with existing configuration."
+                "Reserved volume declaration conflicts with existing configuration."
             )
-        result = copy.deepcopy(config)
         result.setdefault("volumes", {})[logical] = {"name": identity, "external": True}
         result["services"][name].setdefault("volumes", []).append(
-            {"type": "volume", "source": logical, "target": "/data"}
+            {"type": "volume", "source": logical, "target": target}
         )
-        return result
-    return config
+    return result
 
 
 def runtime_config(stack):
@@ -286,8 +307,8 @@ def backup_capacity(stack, state_dir):
     size = stack.sql("SELECT pg_database_size(current_database());", database, user)
     if not re.fullmatch(r"[1-9][0-9]*", size):
         raise UpdaterError("Cannot establish DB backup capacity.")
-    # Full logical DB only; never du/walk/copy the photo or ML-cache trees.
-    required = 2 * int(size) + 64 * MIB
+    # Database copies only; the photo and ML-cache trees are never walked or copied.
+    required = 4 * int(size) + 1024 * MIB
     path = Path(state_dir)
     while not path.exists():
         path = path.parent
@@ -302,7 +323,8 @@ def backup_capacity(stack, state_dir):
         "required_backup_free_bytes": required,
         "available_bytes": available,
         "photo_copy_required": False,
-        "parallel_rehearsal": False,
+        "trial_before_switch": True,
+        "automatic_rollback": "until_ports_open",
     }
 
 
@@ -408,10 +430,134 @@ def dump_database(stack, destination):
         )
 
 
+def gated_config(candidate):
+    """The final release with every way in closed: no ports, only its own network."""
+    result = copy.deepcopy(candidate)
+    if ((result.get("networks") or {}).get("default") or {}).get("external"):
+        raise UpdaterError("An external default network cannot be closed for checks.")
+    for name, service in result["services"].items():
+        service.pop("ports", None)
+        if name == "immich-server":
+            service["networks"] = {"default": None}
+        elif service.get("networks"):
+            service["networks"] = {**service["networks"], "default": None}
+    result.setdefault("networks", {}).setdefault("default", {})
+    return result
+
+
+def cluster_entries(path):
+    """Everything except old clusters kept by earlier major upgrades."""
+    return [p for p in Path(path).iterdir() if not re.fullmatch(r"\d+\.bak", p.name)]
+
+
+def file_census(entries):
+    result = {}
+    for entry in entries:
+        paths = [entry, *entry.rglob("*")] if entry.is_dir() else [entry]
+        for path in paths:
+            if path.is_file() and not path.is_symlink():
+                key = str(path.relative_to(entry.parent))
+                result[key] = path.stat().st_size
+    return result
+
+
+def copy_entries(entries, target):
+    if entries:
+        run(
+            ["cp", "-a", "--reflink=auto", "--", *map(str, entries), str(target)],
+            timeout=1800,
+        )
+
+
+def save_database_files(source, destination):
+    destination.mkdir(mode=0o700)
+    entries = cluster_entries(source)
+    copy_entries(entries, destination)
+    run(["sync", "-f", str(destination)], timeout=300)
+    if not entries or file_census(entries) != file_census(cluster_entries(destination)):
+        raise UpdaterError("Database file copy is incomplete.")
+
+
+def old_clusters(path):
+    return {p.name for p in Path(path).iterdir() if re.fullmatch(r"\d+\.bak", p.name)}
+
+
+def restore_database_files(saved, target, keep):
+    """Containers are gone and nobody could upload; put the exact old files back."""
+    entries = cluster_entries(saved)
+    if not entries:
+        raise UpdaterError("Saved database files are missing.")
+    for entry in cluster_entries(target):
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    # This upgrade's own <major>.bak would block the next attempt; older ones stay.
+    for name in old_clusters(target) - set(keep):
+        shutil.rmtree(Path(target) / name)
+    copy_entries(entries, target)
+    run(["sync", "-f", str(target)], timeout=300)
+    if file_census(entries) != file_census(cluster_entries(target)):
+        raise UpdaterError("Database files were not restored completely.")
+
+
+def start(stack, major, selected, user, database, check, *, timeout=1200):
+    """Database first, then the rest. Compose `--wait` gives up on a single early
+    restart of the server, which is normal while PostgreSQL is still starting."""
+    stack.call("up", "-d", "--no-deps", "database", timeout=300)
+    trial.wait_database(stack, user, database, major)
+    stack.call("up", "-d", "--remove-orphans", timeout=600)
+    trial.wait_server(stack, selected)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return check()
+        except UpdaterError:
+            # Health checks of the slower services may still be in progress.
+            names = list(trial.containers(stack))
+            if time.monotonic() > deadline or trial.crashed(stack, names):
+                raise
+        time.sleep(3)
+
+
+def create_new_folders(old_config, candidate, app):
+    """Docker would create a folder added by a release as root; a server running as
+    another user could not write to it. Existing paths are never touched."""
+    known = {
+        mount.get("source")
+        for service in old_config["services"].values()
+        for mount in service.get("volumes") or []
+    }
+    for service in candidate["services"].values():
+        for mount in service.get("volumes") or []:
+            path = Path(str(mount.get("source")))
+            if (
+                mount.get("type") == "bind"
+                and mount["source"] not in known
+                and path.parent == Path(app)
+                and not os.path.lexists(path)
+            ):
+                trial.make_directory(path, trial.service_owner(service))
+
+
+def restore_configuration(saved):
+    for item in saved:
+        path = Path(item["path"])
+        atomic_bytes(path, Path(item["saved"]).read_bytes(), item["mode"])
+        os.chown(path, item["uid"], item["gid"])
+
+
 def apply(
-    source_path, candidate_path, selected, installed, state_dir, *, failure_hook=None
+    source_path,
+    candidate_path,
+    plan,
+    selected,
+    installed,
+    state_dir,
+    *,
+    failure_hook=None,
 ):
-    """One production stack. Caller owns its operation lock. No automatic DB restore."""
+    """One production stack. Caller owns its operation lock."""
     version(selected)
     version(installed)
     source_path, candidate_path = Path(source_path), Path(candidate_path)
@@ -423,21 +569,26 @@ def apply(
     candidate = json.loads(candidate_path.read_text())
     if db_identity(candidate) != db_identity(old_config):
         raise UpdaterError("Candidate changed the database being backed up.")
-    if candidate.get("name") != old_config.get("name") or set(
-        candidate["services"]
-    ) != set(old_config["services"]):
+    if candidate.get("name") != old_config.get("name"):
         raise UpdaterError("Candidate project/service identity changed.")
-    if candidate.get("volumes", {}) != old_config.get("volumes", {}):
-        raise UpdaterError("Candidate volume identities changed.")
+    require_data_preserved(old_config, candidate)
     for name, service in candidate["services"].items():
-        if service.get("volumes", []) != old_config["services"][name].get(
-            "volumes", []
+        if service.get("ports", []) != old_config["services"].get(name, {}).get(
+            "ports", []
         ):
-            raise UpdaterError("Candidate data mounts changed.")
-        if service.get("ports", []) != old_config["services"][name].get("ports", []):
             raise UpdaterError("Candidate port publication changed.")
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", service.get("image", "")):
             raise UpdaterError("Candidate images must be immutable local IDs.")
+    gated = gated_config(candidate)
+    user, database = db_identity(old_config)
+    database_path = trial.host_path(old_config, trial.database_mount(old_config))
+    if (
+        trial.database_mount(candidate)["source"]
+        != (trial.database_mount(old_config)["source"])
+    ):
+        raise UpdaterError("Candidate data mounts changed.")
+    if plan["from"] != plan["to"] and not plan["upgrade_image"]:
+        raise UpdaterError("PostgreSQL major change without its upgrade image.")
     old_pinned = running_pinned(source, config=old_config)
     backup = root / ("db-backup-" + uuid.uuid4().hex)
     backup.mkdir(mode=0o700)
@@ -468,12 +619,16 @@ def apply(
         "backup": str(backup),
         "configurations": saved,
         "database_scope": "full",
+        "database_plan": plan,
+        "old_clusters": sorted(old_clusters(database_path)),
         "media_backup": False,
-        "automatic_downgrade": False,
         "mutation_started": False,
     }
     journal = root / JOURNAL
     marker = source_path.parent / APPLICATION_MARKER
+    files = backup / "database-files"
+    gate_path = backup / "gated-compose.json"
+    atomic_bytes(gate_path, compose_bytes(gated))
     # Recheck the actual source after pulls/config preparation, directly before stop.
     require_upgrade(
         healthy(source, expected_config=old_config)["version"], installed, selected
@@ -483,6 +638,10 @@ def apply(
         marker, {"profile": PROFILE, "journal": str(journal), "state_dir": str(root)}
     )
 
+    def enter(phase):
+        state["phase"] = phase
+        state_save(journal, state)
+
     def clear_pending():
         from transaction import sync_parent
 
@@ -490,36 +649,76 @@ def apply(
             path.unlink()
             sync_parent(path)
 
-    stopped = False
+    def hook(stage, stack):
+        if failure_hook:
+            failure_hook(stage, stack)
+
+    def rollback():
+        # A second termination request must not interrupt the recovery itself.
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        mutated = state["mutation_started"]
+        enter("rolling_back")
+        if mutated:
+            Compose(gate_path, old_config["name"]).call(
+                "down", "--remove-orphans", "--timeout", "60", timeout=300
+            )
+            restore_database_files(files, database_path, state["old_clusters"])
+            restore_configuration(saved)
+        old = Compose(backup / "old-compose.json", old_config["name"])
+        start(
+            *(old, plan["from"], installed, user, database),
+            lambda: healthy(old, installed, expected_config=old_pinned),
+        )
+        counted = trial.row_counts(old, user, database)
+        if any(counted.get(k, -1) < v for k, v in state.get("rows", {}).items()):
+            raise UpdaterError("Restored database has fewer rows than before.")
+
     try:
         source.call("stop", "--timeout", "60", "immich-server", timeout=120)
         if source.call("ps", "--status", "running", "-q", "immich-server").strip():
             raise UpdaterError(
                 "Application writer did not stop; no backup/upgrade allowed."
             )
-        stopped = True
-        state["phase"] = "backing_up"
-        state_save(journal, state)
+        enter("backing_up")
+        state["rows"] = trial.row_counts(source, user, database)
         dump_database(source, backup / "database.dump")
+        source.call("stop", "--timeout", "120", "database", timeout=180)
+        if source.call("ps", "--status", "running", "-q", "database").strip():
+            raise UpdaterError("PostgreSQL did not stop; its files cannot be copied.")
+        save_database_files(database_path, files)
         state["backup_verified"] = True
-        state["phase"] = "upgrading"
-        # Durable boundary precedes any target configuration/start that may migrate DB.
+        hook("backed_up", source)
+        # Durable boundary precedes anything that may change the database files.
         state["mutation_started"] = True
-        state_save(journal, state)
+        enter("upgrading")
+        create_new_folders(old_config, candidate, source_path.resolve().parent)
+        if plan["upgrade_image"]:
+            trial.upgrade_database(backup, gated, plan, user, database)
+            hook("database_upgraded", source)
+        closed = Compose(gate_path, old_config["name"])
+        images = {name: s["image"] for name, s in candidate["services"].items()}
+        start(
+            *(closed, plan["to"], selected, user, database),
+            lambda: healthy(closed, selected, images, expected_config=gated),
+        )
+        hook("checking", closed)
+        found = trial.row_counts(closed, user, database)
+        if any(found.get(k, -1) < v for k, v in state["rows"].items()):
+            raise UpdaterError("New release shows fewer rows than before the update.")
+        # From here uploads are possible: the old database must never come back.
+        enter("opening")
         meta = source_path.stat()
         # Resolved environment may contain secrets. Never inherit the old public
         # YAML's mode, and never let Compose re-interpolate literal '$' settings.
         atomic_bytes(source_path, compose_bytes(candidate), 0o600)
         os.chown(source_path, meta.st_uid, meta.st_gid)
         active = Compose(source_path, old_config["name"])
-        active.call("up", "-d", "--wait", "--wait-timeout", "900", timeout=1200)
-        if failure_hook:
-            failure_hook(active)
-        tests = healthy(
-            active,
-            selected,
-            {name: s["image"] for name, s in candidate["services"].items()},
+        tests = start(
+            *(active, plan["to"], selected, user, database),
+            lambda: healthy(active, selected, images),
         )
+        hook("opened", active)
         from immich_updater import persist_version
 
         persist_version(source_path.parent, selected)
@@ -527,45 +726,57 @@ def apply(
         state["checks"] = tests
         state_save(backup / "update-receipt.json", state)
         clear_pending()
+        # The verified dump stays; the bulky file copy only served the rollback.
+        shutil.rmtree(files, ignore_errors=True)
         log(
             "execution",
             stage="complete",
             profile=PROFILE,
             target=selected,
             database_backup_verified=True,
+            database_plan=plan,
             media_backup=False,
-            parallel_rehearsal=False,
         )
         return state
     except BaseException as exc:
+        failed_phase = state["phase"]
         state["error_type"] = type(exc).__name__
         setattr(exc, "mutation_started", state["mutation_started"])
-        state["diagnostic"] = failure_details(exc, state["phase"])
-        if state["mutation_started"]:
-            state["phase"] = "needs_attention"
-            state_save(journal, state)
-            log(
-                "execution",
-                stage="needs_attention",
-                target=selected,
-                backup=str(backup),
-                automatic_retry=False,
-                automatic_downgrade=False,
-            )
-        elif stopped:
-            # Read-only dump failed before target startup: resume only the unchanged old stack.
+        state["diagnostic"] = failure_details(exc, failed_phase)
+        if failed_phase in ("stopping_writer", "backing_up", "upgrading"):
             try:
-                Compose(backup / "old-compose.json", old_config["name"]).call(
-                    "up", "-d", "--wait", "--wait-timeout", "240", timeout=300
-                )
-                healthy(Compose(source_path), installed)
-                state["phase"] = "aborted_before_update"
+                if failed_phase == "upgrading":
+                    trial.save_logs(
+                        Compose(gate_path, old_config["name"]),
+                        root / "last-failed-update.log",
+                    )
+                rollback()
+            except BaseException as failure:
+                state["rollback_diagnostic"] = failure_details(failure, "rolling_back")
+            else:
+                state["phase"] = "rolled_back"
                 state_save(backup / "update-receipt.json", state)
                 clear_pending()
-            except BaseException:
-                state["phase"] = "needs_attention"
-                state_save(journal, state)
-        else:
-            state["phase"] = "needs_attention"
-            state_save(journal, state)
+                shutil.rmtree(files, ignore_errors=True)
+                log(
+                    "execution",
+                    stage="rolled_back",
+                    target=selected,
+                    running=installed,
+                    failed_phase=failed_phase,
+                )
+                result = RolledBack("Previous release restored.")
+                result.diagnostic = getattr(exc, "diagnostic", {})
+                setattr(result, "mutation_started", state["mutation_started"])
+                raise result from exc
+        state["phase"] = "needs_attention"
+        state_save(journal, state)
+        log(
+            "execution",
+            stage="needs_attention",
+            target=selected,
+            backup=str(backup),
+            failed_phase=failed_phase,
+            automatic_retry=False,
+        )
         raise

@@ -1,9 +1,10 @@
 # Immich Updater
 
-A delayed automatic updater for a stock four-service Immich Docker Compose stack.
-The current `single-stack-v1` workflow operates on **one running installation**:
-no parallel Immich, sampled library, migration rehearsal or automatic downgrade.
-Short downtime and owner intervention after a failed update are an explicit tradeoff.
+A delayed automatic updater for a stock Immich Docker Compose stack. The current
+`trial-rollback-v2` workflow does not try to predict what a release changes. It
+**tries the complete release on a copy of the database** while the installed one
+keeps running, switches only after that trial passes, and goes back by itself if the
+switch fails before anyone could upload to the new release.
 
 Internal architecture, installation/activation boundaries, read-only checks and
 failure handling: [operations runbook](docs/OPERATIONS.md). Synthetic evidence and
@@ -18,88 +19,81 @@ real-host acceptance limits: [verification](docs/VERIFICATION.md).
 | Choice | Highest eligible stable semantic version. Each release ages independently; no RC/beta/downgrade or mutable target tag. |
 | Security | Check installed and candidate against official published, non-withdrawn advisories. Applicable high/critical or unresolved serious applicability veto; retrieval fails closed. |
 | Urgent fix | Only a confirmed high/critical installed vulnerability plus a shipped corresponding fix can bypass age, not other gates. |
-| Release prose | No issue search, manual per-release approval or keyword veto on `Breaking Changes`. Rehearsal is not performed. |
-| Failure | A durable pending update blocks further updates until the owner inspects it. No restart/downgrade loop or old image over a migrated DB. |
+| Release prose | No issue search, manual per-release approval or keyword veto on `Breaking Changes`. The trial decides whether the release works here. |
+| Failed trial | Production is untouched. The release is retried after seven days, or a newer one is chosen earlier. |
+| Failed switch | Before the new release is opened: previous database files, configuration and images return, and that release is not repeated. After it is opened: nothing is rolled back and the owner must inspect it. |
 
 ## Execution
 
-1. Bind the server to the stock local database and require its actual version to
-   match selection, with a strictly newer target. Check the existing runtime and
-   space for a full **logical database** backup.
-   There is no clone-memory gate or traversal/copy of the photo library.
-2. Resolve the selected release's official Compose template using neutral placeholders
-   and an explicit template environment, never real DB passwords or storage paths.
-   Copy already-resolved site settings/mounts, including named volumes and absent
-   port publication, pull the explicit images while the old stack is still available,
-   and pin local image IDs. Recheck security before downtime.
-3. Require actual container bind/named-volume identities and read/write modes to
-   match the resolved configuration before stopping any writer. Record the actual old
-   images and privately save the original Compose file and `.env`, including metadata.
-4. Stop only the `immich-server` writer and verify that it stopped. Dump the complete
-   PostgreSQL database in custom format, fsync it, verify `PGDMP` and parse its table
-   of contents with the installed `pg_restore`. An incomplete/failed backup never
-   authorizes target startup. PostgreSQL remains up for the dump.
-5. Write a durable mutation boundary, publish the pinned candidate as a private
-   mode0600 file (it contains resolved environment values), and run normal
-   `docker compose up -d --wait` for the same project. No second stack is started and
-   production RAM, Node heap and database tuning are not reduced.
-6. Check all expected containers, health where defined, exact pinned image IDs,
-   the selected server version and ping API. Persist `IMMICH_VERSION` only after
-   those checks and retain a private update receipt/backup.
+1. **Check.** Bind the server to its local database, require the actual version to
+   match the selection with a strictly newer target, verify real container mounts and
+   free space. The photo library is never traversed or copied.
+2. **Prepare.** Take the selected release's official Compose file whole and lay only
+   this site's own values over it. New services, folders, volumes and settings arrive
+   with the release; a site value identical to the previous official one follows the
+   new release. Real passwords and paths are never parsed as template input. Pull and
+   pin all images while the old stack keeps running.
+3. **PostgreSQL major.** If the release needs a newer major, use Immich's own
+   `-upgrade` image of exactly that tag, then the normal image. A downgrade or a
+   missing upgrade image stops the update before any downtime.
+4. **Trial.** Start the candidate on a `pg_basebackup` copy under a separate project:
+   no published ports, an internal network, an empty media folder and memory limits
+   that make the kernel sacrifice the trial first. Machine learning is not started.
+   Require migrations, version, ping, a real login on the copy, albums, photo list and
+   unchanged numbers of users, photos and albums. Remove everything afterwards.
+   Too little free memory or disk postpones the trial without blaming the release.
+5. **Back up.** Recheck security, stop the server, dump and verify the complete
+   database, stop PostgreSQL and copy its files.
+6. **Switch while closed.** Start the new release without published ports and outside
+   shared networks, repeat the checks. Any failure or termination here restores the
+   old files, configuration and exact old images.
+7. **Open.** From this moment uploads are possible, so an old database is never put
+   back. A failure keeps the actual state, both copies and a marker that blocks
+   further updates until the owner inspects it.
 
-Resolved Compose files escape literal `$` settings during materialization and
-decode Compose's escaped config output; passwords, Unicode and paths do not pass
-through a second interpolation layer. Creation of secret-containing temporary files
-is private from the first open, regardless of the original Compose's old permissions.
+A release is refused, not guessed, when it removes a data mount or a required service,
+adds a mandatory setting without a default, or needs a locally built image.
 
-Older stock Redis images declare `VOLUME /data`, so Docker creates a volume even
-when the site's Compose file lists none. Read-only checks accept only this Redis
-volume, after verifying the actual immutable running image declares `/data`.
-The update pins the existing volume as an explicit external mapping in both the
-candidate and old-image checkpoint, including when the new Redis/Valkey image no
-longer declares that volume. Installation does not change the running stack.
-Missing/different configured mounts, other undeclared mounts, changed volume names
-and state-storage overlap still fail closed; no volume is deleted or reset.
+Resolved Compose files escape literal `$` settings; files containing secrets are
+private from the first open. Implicit volumes are accepted only for Redis `/data` and
+for the unused PostgreSQL parent folder that newer images declare, after checking the
+declaration of the image actually running. Other mount drift fails closed; no
+production volume is deleted. Failures log a safe stage, operation and exit status,
+never raw stderr, credentials or resolved configuration. Logs of a failed trial or
+switch stay in private files on the server.
 
-If backup fails before migration, resume the unchanged old images when possible.
-If target startup or post-checks fail, retain the actual state and backup for owner
-inspection. The same candidate is not retried while its pending marker exists.
-Failures log safe stage, source location, operation, exit status and allowlisted
-error hints when available. They never publish raw stderr, full argv, credentials
-or resolved configuration. A failure before `apply` does not claim a nonexistent
-private update receipt. Migration-side failures retain boundary/diagnostic state.
-A failed check does not prove the website is down; the external monitor checks
-availability independently. A successful check is not full functional certification.
+### What the checks cannot see
+
+A release that starts and passes these checks but behaves differently, such as
+dropping an old mobile client, is not detected. Machine learning, thumbnails and
+original files are not part of the trial.
 
 ### Backup boundaries
 
 The updater backs up the database, configuration and previous image identities.
-**It does not back up photos/videos**, recursively copy media/cache directories,
-perform a full-state restore drill or promise automatic recovery. Keep a separate
-backup of original files: a database dump alone cannot recover a deleted original.
-Backup admission is currently `2 × live database size + 64 MiB` free on the state
-filesystem. Historical backups are retained; no automatic prune/deletion is enabled.
+**It does not back up photos/videos.** Keep a separate backup of original files: a
+database dump alone cannot recover a deleted original. Admission requires
+`4 × live database size + 1 GiB` free on the state filesystem. The verified dump is
+kept; the file copy is removed after success or a completed rollback. Historical
+dumps and old clusters left by PostgreSQL upgrades are not pruned.
 
 Immich [does not support downgrade](https://docs.immich.app/install/upgrading/).
-Recovery after migration requires compatible DB restoration and intact originals,
-not just older images. Do not restore an old DB over newly accepted uploads without
-considering those writes. The [official backup instructions](https://docs.immich.app/administration/backup-and-restore/)
-explain database/file compatibility and recovery. The old complete-filesystem backend
-is preserved as historical code, not invoked by this updater.
+Recovery after the new release was opened requires compatible DB restoration and intact
+originals, and must account for newer uploads. See the
+[official backup instructions](https://docs.immich.app/administration/backup-and-restore/).
 
 ## Requirements
 
 - Linux, Python 3.10+, `python3-venv`, Git, Docker 24+ and Compose supporting `up --wait`.
-- Exactly `immich-server`, `immich-machine-learning`, `database`, `redis`, standard
-  `/data` and PostgreSQL mappings, a regular `.env` and one Compose file. Server DB
-  host/user/database/password must match the local `database` service on port5432,
-  including actual container settings; external DB/URL/file overrides are rejected.
+- The services of the installed release's official Compose file, standard media and
+  PostgreSQL mappings, a regular `.env` and one Compose file. Server DB
+  host/user/database/password must match the local `database` service on port5432;
+  external DB/URL/file overrides are rejected.
 - Supported stock CPU deployment; GPU/custom entrypoint or changed topology is not
   silently translated into another deployment.
 - Root for the owner-run installer/update; private state outside all data mounts.
-  No clone cgroup/systemd RAM controller or isolated clone gateway is required.
-- Enough disk for the DB/config backups and selected images. No extra photo-copy
-  capacity or fixed available-RAM threshold is required.
+- About 1.8 GiB of available memory for the trial, checked immediately before it.
+- Enough disk for database copies and the selected images.
 
 ## Installation
 
@@ -111,8 +105,8 @@ sudo python3 tools/install.py --app-dir /opt/immich --expected-revision COMMIT_S
 
 The installer disables the old daily timer, refuses an active updater or unfinished
 legacy transaction, privately stages dependencies, runs package tests, and performs
-**read-only** runtime/DB-backup-space validation. It does not stop or update Immich,
-pull target images, create a clone or rehearse a migration. It preserves the previous
+**read-only** runtime/DB-space validation. It does not stop or update Immich,
+pull target images or run a trial. It preserves the previous
 updater and emits `PREPARED_TIMER_DISABLED` only for an unchanged complete package.
 Package bytes must match every packaged file in the requested commit, not just
 `HEAD`; installed activation is bound to that private verified manifest. Symlinked
@@ -138,7 +132,7 @@ failure. Do not enable an old timer manually after `STOP`.
 ```
 
 `--prepare-only` is now a deprecated alias for read-only `--preflight-only`, not a
-rehearsal. `--as-of` is permitted only for `--dry-run`. Normal invocations own an
+trial. `--as-of` is permitted only for `--dry-run`. Normal invocations own an
 application lock; the application-bound `.immich-updater-interrupted.json`, default
 and selected-state `simple-update.json`, and legacy transaction markers block updates.
 Changing `--state-dir` does not bypass a failed/interrupted update.
@@ -158,6 +152,9 @@ The monitor reuses an existing `notification_outbox.send` module through an expl
 are embedded in this repository. Run it on a different host if VM-wide failures must
 be observed. A sleeping/offline monitor host or failed Telegram path delays alerts.
 The monitor reports endpoint unavailability, not a proven server/migration cause.
+With `--updater-python` it also asks the updater's own dry run once a day, after the
+update hour, which release was due. If the server still runs an older one, it sends one
+notice per skipped release. The exact reason stays in the private journal of the server.
 It never restarts or edits the application. [Verification](docs/VERIFICATION.md)
 separates updater tests, synthetic migrations, notification delivery and real-host deployment.
 
@@ -166,18 +163,14 @@ separates updater tests, synthetic migrations, notification delivery and real-ho
 ```bash
 .venv/bin/python -m unittest discover -s tests -q
 .venv/bin/python tools/install.py --self-test
-.venv/bin/python -m compileall -q immich_updater.py simple_update.py compose_runtime.py availability_monitor.py transaction.py risk_checks.py tests tools archive
+.venv/bin/python -m compileall -q immich_updater.py simple_update.py trial.py compose_runtime.py availability_monitor.py transaction.py risk_checks.py tests tools archive
 ```
 
-The active Compose transport is `compose_runtime.py`; `transaction.py` contains
-only state/image/candidate preparation, and `simple_update.py` owns application
-updates. Legacy rehearsal, resource/sample policy and full-state recovery live in
-[`archive/`](archive/README.md). Their 106 regressions live in `tests/legacy/` and
-run with repository-wide discovery, but are not installed. The installer packages
-21 files and 146 active tests; it excludes historical controllers, developer live
-fixtures and Pillow. No active module imports the archive. The full repository
-suite has 252 tests, retaining all 247 original tests plus five new transport and
-import-isolation checks.
+`compose_runtime.py` is the Compose transport, `transaction.py` prepares the candidate,
+`trial.py` runs it on a copy and `simple_update.py` switches or goes back. The retired
+RAM/sample rehearsal and full-state recovery live in [`archive/`](archive/README.md);
+their 106 regressions run with repository-wide discovery but are not installed. No
+active module imports the archive.
 
 Developer style checks (formatter tooling is not a runtime dependency):
 

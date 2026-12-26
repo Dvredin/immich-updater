@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Delayed single-stack Immich updates with DB/config backup and post-start checks."""
+"""Delayed Immich updates: try the release on a database copy, switch, or go back."""
 
 import argparse
 import fcntl
@@ -20,6 +20,7 @@ from risk_checks import GitHub, SERIOUS, advisory_risks, log, stamp, version
 IMMICH_DIR = "/opt/immich"
 PATCH_DAYS = 3
 FEATURE_DAYS = 7
+RETRY_TRIAL_DAYS = 7
 
 
 def release_version(release):
@@ -176,6 +177,26 @@ def choose(github, current, as_of, quarantine=None):
     return None
 
 
+def active_quarantine(path, as_of):
+    """Releases not to try now. Entries without a date never expire."""
+    data = json.loads(path.read_text()) if path.is_file() else {}
+    return {
+        name: entry
+        for name, entry in data.items()
+        if not (isinstance(entry, dict) and entry.get("until"))
+        or as_of < stamp(entry["until"])
+    }
+
+
+def quarantine_release(path, selected, reason, until=None):
+    from transaction import state_save
+
+    data = json.loads(path.read_text()) if path.is_file() else {}
+    data[selected] = {"reason": reason, "until": until.isoformat() if until else None}
+    state_save(path, data)
+    log("quarantine", target=selected, **data[selected])
+
+
 def compose_file(directory, explicit):
     if explicit:
         path = Path(explicit).resolve()
@@ -209,7 +230,15 @@ def run(args):
         if args.state_dir
         else directory / ".immich-updater-state"
     )
-    from simple_update import apply, preflight, check_pending, require_upgrade
+    from simple_update import (
+        PROFILE,
+        RolledBack,
+        apply,
+        check_pending,
+        preflight,
+        require_upgrade,
+        runtime_config,
+    )
 
     if args.preflight_only or args.prepare_only:
         receipt = preflight(compose_file(directory, args.compose_file), state_dir)
@@ -221,9 +250,7 @@ def run(args):
     args.execution_stage = "release_selection"
     current = current_version(args.server_url)
     quarantine_path = state_dir / "quarantine.json"
-    quarantine = (
-        json.loads(quarantine_path.read_text()) if quarantine_path.is_file() else {}
-    )
+    quarantine = active_quarantine(quarantine_path, as_of)
     log(
         "check",
         installed=tag(current),
@@ -231,7 +258,7 @@ def run(args):
         dry_run=args.dry_run,
         patch_days=PATCH_DAYS,
         feature_days=FEATURE_DAYS,
-        profile="single-stack-v1",
+        profile=PROFILE,
     )
     chosen = choose(GitHub(), current, as_of, quarantine)
     if chosen is None:
@@ -250,7 +277,6 @@ def run(args):
         decision="dry_run" if args.dry_run else "update",
         target=selected,
         urgent=urgent,
-        parallel_rehearsal=False,
     )
     if args.dry_run:
         return 0
@@ -259,13 +285,26 @@ def run(args):
     receipt = preflight(source_path, state_dir)
     require_upgrade(receipt["runtime"]["version"], tag(current), selected)
     log("preflight", **receipt)
+    from compose_runtime import Compose, Unsupported
     from transaction import candidate_config
+    from trial import TrialFailed, run_trial
 
     args.execution_stage = "candidate_preparation"
     log(
         "stage", stage=args.execution_stage, target=selected, production_mutations=False
     )
-    candidate = candidate_config(source_path, selected, state_dir / "candidates")
+    retry_at = as_of + timedelta(days=RETRY_TRIAL_DAYS)
+    try:
+        candidate, plan = candidate_config(
+            source_path, selected, state_dir / "candidates", tag(current)
+        )
+        args.execution_stage = "trial"
+        log("stage", stage="trial", target=selected, production_mutations=False)
+        site = runtime_config(Compose(source_path))
+        run_trial(source_path, site, candidate, plan, selected, state_dir / "trials")
+    except (TrialFailed, Unsupported) as exc:
+        quarantine_release(quarantine_path, selected, exc.reason, retry_at)
+        raise
     # Re-read security immediately before downtime; pulls may have taken a while.
     refreshed = GitHub()
     args.execution_stage = "security_recheck"
@@ -274,9 +313,14 @@ def run(args):
     )
     if blocks:
         raise ValueError("Candidate acquired an unresolved/serious security advisory.")
-    args.execution_stage = "single_stack_apply"
+    args.execution_stage = "switch"
     log("stage", stage=args.execution_stage, target=selected)
-    apply(source_path, candidate, selected, tag(current), state_dir)
+    try:
+        apply(source_path, candidate, plan, selected, tag(current), state_dir)
+    except RolledBack:
+        # Another attempt would repeat the downtime; wait for the next release.
+        quarantine_release(quarantine_path, selected, "rolled_back")
+        raise
     return 0
 
 
@@ -295,12 +339,12 @@ def parser():
     result.add_argument(
         "--preflight-only",
         action="store_true",
-        help="Read-only runtime/DB-backup-space validation; no clones, pulls or update.",
+        help="Read-only runtime/DB-space validation; no trial, pulls or update.",
     )
     result.add_argument(
         "--prepare-only",
         action="store_true",
-        help="Deprecated alias for read-only --preflight-only; never performs rehearsal.",
+        help="Deprecated alias for read-only --preflight-only; never runs a trial.",
     )
     result.add_argument(
         "--verbose",

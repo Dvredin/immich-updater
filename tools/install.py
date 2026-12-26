@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Install the single-stack updater: read-only host validation, leave timer OFF.
-No parallel Immich, file-library clone, rehearsal or automatic downgrade.
+"""Install the updater: read-only host validation, leave timer OFF.
+Installation itself never runs a trial, stops or updates Immich.
 --activate verifies the package and host before enabling the existing daily timer.
 """
 
@@ -100,6 +100,7 @@ PACKAGE_FILES = (
     "simple_update.py",
     "compose_runtime.py",
     "transaction.py",
+    "trial.py",
     "availability_monitor.py",
     "risk_checks.py",
     "requirements.txt",
@@ -107,6 +108,7 @@ PACKAGE_FILES = (
     "systemd/immich-updater.timer",
     "tools/install.py",
     "tests/test_simple.py",
+    "tests/test_trial.py",
     "tests/test_candidate.py",
     "tests/test_availability.py",
     "tests/test_automation.py",
@@ -233,9 +235,9 @@ def gate(output):
         row
         for row in rows
         if row.get("event") == "preflight"
-        and row.get("profile") == "single-stack-v1"
+        and row.get("profile") == "trial-rollback-v2"
         and row.get("source_mutations") is False
-        and row.get("parallel_rehearsal") is False
+        and row.get("trial_before_switch") is True
         and row.get("photo_copy_required") is False
         and row.get("required_backup_free_bytes", 0) > 0
         and row.get("available_bytes", 0) >= row["required_backup_free_bytes"]
@@ -247,7 +249,7 @@ def gate(output):
         (accepted[0].get("runtime") or {}).get("version", ""),
     ):
         raise StopInstall(
-            "Нет подтверждённого read-only preflight single-stack-v1. Таймер выключен."
+            "Нет подтверждённого read-only preflight trial-rollback-v2. Таймер выключен."
         )
     return accepted[0]["runtime"]["version"]
 
@@ -310,7 +312,7 @@ def activate(release_lock=None):
     receipt = json.loads(READY.read_text())
     if (
         receipt.get("status") != "prepared"
-        or receipt.get("profile") != "single-stack-v1"
+        or receipt.get("profile") != "trial-rollback-v2"
         or receipt.get("revision") != REVISION
     ):
         raise StopInstall("Нет подходящего успешного отчёта установки.")
@@ -464,7 +466,7 @@ def install():
         raise StopInstall("Каталог состояния должен быть обычным и приватным (0700).")
     log_path = STATE / ("preflight-" + stamp + ".log")
     print(
-        "Проверка единственного рабочего стека и места для бэкапа БД. Клоны и репетиция отключены; обновление не запускается.",
+        "Проверка рабочего стека и места для копий БД. Проба и обновление не запускаются.",
         flush=True,
     )
     prepared = logged_call(
@@ -541,7 +543,7 @@ def install():
         raise StopInstall("Неожиданная активация таймера. Не выдаю готовность.")
     receipt = {
         "status": "prepared",
-        "profile": "single-stack-v1",
+        "profile": "trial-rollback-v2",
         "revision": REVISION,
         "installed": target,
         "production_upgrade": False,
@@ -555,7 +557,7 @@ def install():
     }
     private(READY, json.dumps(receipt, indent=2) + "\n")
     print(
-        "PREPARED_TIMER_DISABLED: single-stack updater установлен; рабочий стек и место для бэкапа БД проверены. Репетиции нет; Immich НЕ обновлён.",
+        "PREPARED_TIMER_DISABLED: updater установлен; рабочий стек и место для копий БД проверены. Immich НЕ обновлён.",
         flush=True,
     )
     print("Старый updater сохранён: " + str(backup), flush=True)
@@ -568,9 +570,9 @@ def self_test():
         raise StopInstall("Неполный пакет.")
     fixture = {
         "event": "preflight",
-        "profile": "single-stack-v1",
+        "profile": "trial-rollback-v2",
         "source_mutations": False,
-        "parallel_rehearsal": False,
+        "trial_before_switch": True,
         "photo_copy_required": False,
         "required_backup_free_bytes": 100,
         "available_bytes": 101,
@@ -594,9 +596,9 @@ def self_test():
         json.dumps(
             {
                 "self_test": "passed",
-                "profile": "single-stack-v1",
+                "profile": "trial-rollback-v2",
                 "package_files": len(files),
-                "no_parallel_rehearsal": True,
+                "trial_before_switch": True,
                 "system_changes": False,
             }
         )

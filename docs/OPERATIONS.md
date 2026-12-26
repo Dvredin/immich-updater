@@ -1,6 +1,6 @@
 # Immich updater: architecture and operations
 
-The active implementation is `single-stack-v1`. This is the internal maintenance
+The active implementation is `trial-rollback-v2`. This is the internal maintenance
 runbook, not a claim that any particular future upgrade has succeeded. Deployment
 receipts and the exact installed revision belong in the private
 `DEPLOYMENT_HANDOFF.md`; public test evidence belongs in
@@ -13,20 +13,19 @@ receipts and the exact installed revision belong in the private
 | `immich_updater.py` | Read the installed version, select the highest eligible stable release, enforce release-age and official security gates, and coordinate one update. |
 | `risk_checks.py` | Retrieve and interpret official release/security evidence. Serious unresolved applicability and failed retrieval block updating. |
 | `compose_runtime.py` | Docker/Compose transport, literal-setting serialization and `UpdaterError` diagnostics; no clone or recovery dependencies. |
-| `transaction.py` | Private state/config writes, official Compose adaptation, verified site/volume retention and immutable image pinning before downtime. |
+| `transaction.py` | Private state/config writes, three-way merge of the installed official file, the site and the new official file, PostgreSQL major plan, image pinning before downtime. |
+| `trial.py` | Run the complete candidate on a database copy, isolated from photos, ports and outside networks; compare row counts and sign in. |
 | `archive/` | Explicitly retired rehearsal, resource/sample policy and full-state recovery. Never imported or installed by the active updater. |
-| `simple_update.py` | Validate the running stack and data identities, capture a verified logical PostgreSQL backup and configuration, update the same Compose project, and retain failure boundaries. |
+| `simple_update.py` | Validate the running stack and data identities, back up, switch while closed, restore the previous release on failure, open, and stop for the owner after that. |
 | `tools/install.py` | Authenticate the exact source/package, stage dependencies and tests, validate the real host read-only, and separately activate the timer. |
 | `immich-updater.timer` / `.service` | Run once daily at 09:35 in the server timezone. `Persistent=true` can catch up after downtime; `Restart=no` prevents a service restart loop. |
 | `availability_monitor.py` | Independently observe the public ping endpoint and send an actionable sustained-outage notice. It neither updates nor repairs the application. |
 
-There is one production application stack. No parallel Immich, sample-library
-rehearsal, whole-photo-library copy, production RAM reduction or automatic downgrade
-is part of the active path. The current timer description reflects single-stack
-updates. The installer retains the historical `50-rehearsal-state.conf` drop-in
-filename to overwrite that existing file safely during upgrades; its content
-contains the active command, not rehearsal. Inspect effective `ExecStart` rather
-than inferring behavior from this compatibility filename.
+The trial project is named `<project>-trial` and exists only during a trial; leftovers
+of an interrupted one are removed before the next. The whole photo library is never
+copied. The installer retains the historical `50-rehearsal-state.conf` drop-in filename
+to overwrite that existing file safely; inspect effective `ExecStart` rather than
+inferring behavior from its name.
 
 ## Release policy
 
@@ -60,7 +59,9 @@ than inferring behavior from this compatibility filename.
 The private installed manifest is outside the source checkout. A matching revision
 marker alone is insufficient: packaged bytes, source identity and application path
 must also match. Documentation edits in a development checkout do not update the
-installed package or authorize redeployment.
+installed package or authorize redeployment. The README and operations/verification
+documents are also authenticated payload files: install from a clean checkout of the
+exact published revision, not an edited development tree.
 
 ## Data identity and update transaction
 
@@ -72,40 +73,31 @@ old-image checkpoint. Preserve it even if the new Redis/Valkey image does not
 provide a `VOLUME` declaration. Other undeclared mounts and explicit identity drift
 remain errors; backup-state storage must not overlap any captured data mount.
 
-Before downtime, the updater adapts the official template using neutral placeholders,
-copies already resolved site settings, and pulls/pins the selected images. Real
-passwords and paths are not parsed as template inputs. Materialization escapes
-literal dollars; secret-containing files are mode0600 from creation.
+The implicit PostgreSQL parent volume declared by newer images is accepted only when the
+real data mount is separately configured; it holds no data.
 
-Immediately before stopping a writer, recheck source version, health and captured
-identities. Stop the server writer only; keep PostgreSQL available for a complete
-custom-format `pg_dump`. Fsync and validate its `PGDMP` header and archive table of
-contents. Only a verified backup permits the durable migration boundary and target
-`docker compose up -d --wait` on the same project.
+## Failure contract
 
-After startup, require expected services, health where defined, exact image IDs,
-version and ping. Persist `IMMICH_VERSION` and write the private successful receipt
-only after those checks. A receipt's successful post-checks are not certification
-of every mobile-client or application feature.
+| Phase in the journal | What happened | State afterwards |
+|---|---|---|
+| trial | Release refused, trial failed or postponed | Old release never stopped. Failed releases wait seven days in `quarantine.json`; postponed ones are retried the next day. |
+| `stopping_writer`, `backing_up` | Failure before the database could change | Old containers start again. |
+| `upgrading` | New release runs with every entrance closed | Database files, both configuration files and old images are restored; row counts must not be lower. The release is quarantined permanently. |
+| `opening` | Uploads may already exist | No restoration. `needs_attention`, both database copies kept, further updates blocked. |
+| `rolling_back` failed | Restoration itself failed | `needs_attention`, copies kept, further updates blocked. |
 
-## Backup and failure contract
+SIGTERM is handled as a failure and restores the old release; the service allows 45
+minutes for that. Power loss leaves the journal and marker for the owner. While closed,
+the application does not answer on its port, so an unfinished switch is visible to the
+external observer.
 
-The updater retains a full logical DB backup, original Compose/`.env` with metadata,
-and actual old image identities. Free-space admission is
-`2 × live database size + 64 MiB`; image pulls also need disk space. No automatic
-backup pruning is enabled. Photos/videos require a separate original-file backup.
-A DB dump alone cannot recover a missing original.
+`last-failed-trial.log` and `last-failed-update.log` in the state directory contain
+application logs. They are private: do not send them, resolved Compose, `.env`, or DB
+dumps to chat. Do not clear markers merely to get another run. To retry a quarantined
+release deliberately, remove its entry from `quarantine.json`.
 
-If backup fails before migration, the unchanged old images may be resumed. Once
-migration may have begun, retain the actual state and backup for owner inspection;
-never run older images against a potentially migrated DB or automatically restore
-an old DB over new uploads.
-
-Application-bound interruption state and selected/default-state journals prevent
-blind retries, including retries with a different state directory. Do not clear
-markers merely to get another run. Inspect the safe stage/source/operation fields,
-then determine the actual mutation boundary and recovery decision. Do not send raw
-Docker inspection output, resolved Compose, `.env`, credentials or DB dumps to chat.
+Free-space admission is `4 × live database size + 1 GiB`; image pulls also need space.
+Dumps and `<major>.bak` clusters are not pruned. Photos/videos require a separate backup.
 
 ## Read-only checks
 
@@ -130,7 +122,7 @@ sudo /opt/immich-updater/.venv/bin/python /opt/immich-updater/immich_updater.py 
 Use `DEPLOYMENT_HANDOFF.md` for the real path. `--as-of` is allowed only with
 `--dry-run`: a forecast uses currently published evidence and does not prove future
 network availability, backup success or completion. `--prepare-only` is a deprecated
-alias of read-only preflight, not a migration rehearsal.
+alias of read-only preflight, not a trial.
 
 To establish the first scheduled upgrade's outcome, inspect the new run rather
 than an older timer `LAST` or service result. Require a fresh completed execution /
@@ -146,12 +138,6 @@ at-least-once, not exactly-once. Sleeping/offline observer hosts or failed Teleg
 transport delay notification. Deployment-specific observer service/recipient belong
 in the workspace availability runbook, not public source.
 
-The cleaned source has 252 tests: 146 active and 106 preserved historical tests.
-The installer copies a closed 21-file payload with active tests only; no archive,
-clone policy, old controller, Pillow or live-fixture runner is required at runtime.
-Fresh-process checks deny all retired imports. Native Compose parser and Node
-transport checks, plus a real Redis volume/key lifecycle across two recreations,
-supplement recording tests. Prior full synthetic Immich migrations and logical
-restore tests are historical evidence, not a new migration of the cleaned source.
-No synthetic fixture certifies the owner's scheduled migration. See the verification
-document and its linked sanitized receipts.
+A skipped release is reported once by the same observer, from the updater's own dry run
+after 12:30 in the configured timezone. No synthetic fixture certifies the owner's
+scheduled migration. See [verification](VERIFICATION.md).

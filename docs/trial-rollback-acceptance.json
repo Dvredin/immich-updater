@@ -1,0 +1,83 @@
+{
+  "stage": "passed",
+  "profile": "trial-rollback-v2",
+  "date": "2026-12-26",
+  "data": "synthetic only, real containers and official images",
+  "full_repository_tests": 284,
+  "active_tests": 178,
+  "historical_tests": 106,
+  "package_files": 23,
+  "live_runs": [
+    {
+      "source": "v3.4.3",
+      "target": "v4.0.1",
+      "database_plan": {
+        "from": 14,
+        "to": 19
+      },
+      "broken_trial": "database_did_not_start",
+      "rolled_back": true,
+      "next_preflight": "v4.0.1",
+      "server_mounts": [
+        "/cache",
+        "/data",
+        "/etc/localtime"
+      ]
+    },
+    {
+      "source": "v3.4.3",
+      "target": "v4.0.1",
+      "database_plan": {
+        "from": 14,
+        "to": 19
+      },
+      "broken_trial": "database_did_not_start",
+      "rolled_back": true,
+      "opened_release_was_not_rolled_back": true,
+      "server_mounts": [
+        "/cache",
+        "/data",
+        "/etc/localtime"
+      ]
+    },
+    {
+      "source": "v3.4.2",
+      "target": "v3.4.3",
+      "database_plan": {
+        "from": 14,
+        "to": 14
+      },
+      "rolled_back": true,
+      "next_preflight": "v3.4.3",
+      "server_mounts": [
+        "/data",
+        "/etc/localtime"
+      ]
+    },
+    {
+      "source": "v3.4.3",
+      "target": "v4.0.1",
+      "database_plan": {
+        "from": 14,
+        "to": 19
+      },
+      "broken_trial": "database_did_not_start",
+      "rolled_back": true,
+      "next_preflight": "v4.0.1",
+      "server_mounts": [
+        "/cache",
+        "/data",
+        "/etc/localtime"
+      ],
+      "server_user": 1000
+    }
+  ],
+  "runs_before_folder_ownership_repair": 3,
+  "runs_after_folder_ownership_repair": 1,
+  "real_host": {
+    "trial_on_database_copy": "passed",
+    "target_equals_installed": true,
+    "application_interrupted": false,
+    "switch_performed": false
+  }
+}

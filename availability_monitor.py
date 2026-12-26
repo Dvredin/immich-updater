@@ -6,12 +6,15 @@ import fcntl
 import importlib
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 
 def save(path, state):
@@ -115,6 +118,57 @@ def check(state, observation, *, url, sender, persist, now=None, failure_thresho
     return receipt
 
 
+def missed_update(command, url, as_of):
+    """Ask the updater's own dry run which release was due; nothing is installed."""
+    result = subprocess.run(
+        [*command, "--dry-run", "--server-url", url, "--as-of", as_of],
+        capture_output=True,
+        timeout=300,
+    )
+    if result.returncode:
+        raise RuntimeError("Updater dry run failed")
+    for line in reversed(result.stdout.splitlines()):
+        row = json.loads(line)
+        if row.get("event") == "decision":
+            return row.get("installed"), row.get("target")
+    raise RuntimeError("Updater dry run made no decision")
+
+
+def check_update(state, find, *, zone, sender, persist, now=None):
+    """Once a day, well after the update hour: tell the owner about a skipped release."""
+    now = time.time() if now is None else now
+    moment = datetime.fromtimestamp(now, ZoneInfo(zone))
+    day = moment.date().isoformat()
+    if (moment.hour, moment.minute) < (12, 30) or state.get("update_day") == day:
+        return None
+    if state.get("failures") or now < state.get("update_retry", 0):
+        return None  # an outage has its own notice
+    state["update_retry"] = now + 1800
+    persist(state)
+    try:
+        due = moment.replace(hour=9, minute=35, second=0, microsecond=0)
+        installed, target = find(due.isoformat())
+        receipt = None
+        if target and state.get("update_notified") != target:
+            receipt = sender(
+                f"⚠️ Хозяин, Immich не обновился до {target}. "
+                f"Он работает на {installed}, фотографии доступны.\n"
+                "Новая версия не прошла проверку или на сервере не хватило места. "
+                "Точная причина записана в журнале обновлятора."
+            )
+            if not isinstance(receipt, dict) or not receipt.get("message_id"):
+                raise RuntimeError("No delivery receipt")
+            state["update_notified"] = target
+    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        state["update_error"] = type(exc).__name__
+        persist(state)
+        return None
+    state.pop("update_error", None)
+    state["update_day"] = day
+    persist(state)
+    return receipt
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", required=True)
@@ -122,6 +176,8 @@ def main():
     parser.add_argument("--sender-directory", required=True)
     parser.add_argument("--chat-id", required=True, type=int)
     parser.add_argument("--topic-id", required=True, type=int)
+    parser.add_argument("--updater-python", help="Also report skipped updates.")
+    parser.add_argument("--update-timezone", default="Europe/Berlin")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     sys.path.insert(0, args.sender_directory)
@@ -152,6 +208,24 @@ def main():
                 print(
                     json.dumps({"event": "outage_notice_sent", **receipt}), flush=True
                 )
+            if args.updater_python:
+                script = str(Path(__file__).resolve().with_name("immich_updater.py"))
+                receipt = check_update(
+                    state,
+                    lambda due: missed_update(
+                        [args.updater_python, script], args.url, due
+                    ),
+                    zone=args.update_timezone,
+                    sender=lambda text: send(
+                        text, chat_id=args.chat_id, topic_id=args.topic_id
+                    ),
+                    persist=lambda value: save(path, value),
+                )
+                if receipt:
+                    print(
+                        json.dumps({"event": "update_notice_sent", **receipt}),
+                        flush=True,
+                    )
             if args.once:
                 return 0
             time.sleep(60)

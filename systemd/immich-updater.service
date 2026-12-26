@@ -1,5 +1,5 @@
 [Unit]
-Description=Delayed single-stack Immich update with DB/config backup
+Description=Delayed Immich update with a trial on a database copy
 Wants=network-online.target
 After=network-online.target docker.service
 StartLimitIntervalSec=2h
@@ -12,6 +12,6 @@ UMask=0077
 Environment=IMMICH_DIR=/opt/immich
 WorkingDirectory=/opt/immich-updater
 ExecStart=/usr/bin/flock -n /var/lib/immich-updater/update.lock /opt/immich-updater/.venv/bin/python /opt/immich-updater/immich_updater.py --immich-dir ${IMMICH_DIR} --verbose
-TimeoutStartSec=45min
-TimeoutStopSec=2min
+TimeoutStartSec=3h
+TimeoutStopSec=45min
 Restart=no

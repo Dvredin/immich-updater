@@ -4,28 +4,40 @@ Operational maintenance: [architecture and runbook](OPERATIONS.md). Exact host
 paths, installed revision and owner receipts live in the private deployment
 handoff; test receipts below are not the current production-state ledger.
 
-## Current workflow: single-stack-v1
+## Current workflow: trial-rollback-v2
 
-The active updater no longer invokes parallel rehearsal, restore drills, clone RAM
-admission or complete-media checkpoint capacity. It retains release age/security
-selection, supported official Compose adaptation, image pinning, operation locking,
-full logical DB/config backup before target startup, and post-start service/image/
-version/ping checks. Failure after migration is retained for owner intervention;
-there is no automatic image downgrade or DB restoration. Media backups are external.
+The previous workflow kept old mounts and settings under a new image and did not
+notice a PostgreSQL major change. A release that moved PostgreSQL from 14 to 19 then
+left the application without a database until manual repair. The current workflow
+tries the whole release on a database copy, uses the official upgrade image and goes
+back by itself until uploads are possible.
 
-Implementation checks cover read-only installer/activation preflight, incomplete
-receipt refusal, missing/stale code manifests, package-command faults and private
-logs, failed DB capture, buffered stream-FD transport, failed writer stop, changed
-mounts, state overlap, failed startup/check retention and blocked repeated updates.
-Controller regression traps forbid calls to old rehearsal/drill/full-copy/RAM gates.
-Pure lifecycle mocks are not deployment evidence.
+Real containers and official images, synthetic data only
+([receipt](trial-rollback-acceptance.json)):
 
-The availability observer's tests cover healthy silence, short failure suppression,
-three-failure threshold, durable pending delivery before send, retry cooldown,
-restart deduplication, recovery rearming and obsolete pending cancellation. A real
-local HTTP server exercises request/response parsing. No application restart exists.
+| Scenario | Result |
+|---|---|
+| v3.4.3 to v4.0.1, PostgreSQL 14 to 19, plain image over the old cluster | Refused in the trial; the installed release kept serving |
+| Same release prepared correctly | Trial passed and left no containers or data behind |
+| Failure after conversion and migrations, entrances still closed | Old files, configuration, images, metadata, login and original photo identical |
+| Same release installed afterwards | Complete; new `/cache` folder present and writable; repeated merge stable |
+| Failure after opening | Not rolled back; repeat blocked until inspection |
+| v3.4.2 to v3.4.3, no major change | Trial, forced rollback and update passed |
+| Server running as an unprivileged user under umask 0077 | Trial, forced rollback and update passed |
 
-## Local maintenance cleanup (not deployed)
+The last case came from a read-only trial on a real host: it failed on folder
+permissions that a root-only fixture had hidden. After the repair, a trial of the
+already installed release on a copy of that host's database passed while the
+application kept answering. No switch was performed there, so a real scheduled update
+on that host is still unproven.
+
+284 tests pass: 178 active ones shipped with the package and 106 historical.
+
+## Previous workflow: single-stack-v1
+
+The sections below describe earlier revisions and are kept as history.
+
+### Maintenance cleanup
 
 The active transport lives in `compose_runtime.py` and raises `UpdaterError`.
 `transaction.py` now contains only private state and candidate/image preparation;

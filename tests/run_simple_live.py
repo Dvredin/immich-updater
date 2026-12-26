@@ -1,130 +1,118 @@
-"""Real, explicitly synthetic stock Immich migration + destructive recovery acceptance.
+"""Real, explicitly synthetic Immich upgrade, failed trial and failed switch.
 
 Root required. Never reads or modifies an existing owner deployment.
 """
 
 import argparse
+import copy
+import hashlib
 import json
 import os
-import re
 import secrets
+import socket
 import sys
+import urllib.request
 import uuid
 from pathlib import Path
 
+import requests
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from compose_runtime import Compose, UpdaterError, private_json, run, compose_bytes
+from compose_runtime import Compose, UpdaterError, private_json, run
 from lab_helpers import invariants, wait_fixture_workers
-from transaction import atomic_bytes, candidate_config
-from simple_update import apply, preflight, healthy, NeedsAttention
-
-import hashlib
-
 from seed_live_fixture import seed
+from simple_update import NeedsAttention, RolledBack, apply, preflight, runtime_config
+from transaction import atomic_bytes, candidate_config
+from trial import TrialFailed, run_trial, wait_server
+
+LOCAL = "localhost"
 
 
-def acceptance(root, selected="v3.2.4", cgroup_parent=None):
-    if os.geteuid() != 0:
-        raise UpdaterError("Root required for real cold PostgreSQL file snapshots.")
-    if cgroup_parent and not re.fullmatch(
-        r"immichupdatertest[a-z0-9]+\.slice", cgroup_parent
-    ):
-        raise UpdaterError(
-            "A lab parent must be an explicitly test-only transient slice."
-        )
-    root = Path(root).resolve()
-    if root.exists():
-        raise UpdaterError(
-            "Use a fresh nonexistent owned lab root; never an existing installation."
-        )
-    root.mkdir(mode=0o700, parents=True)
-    source = root / "source"
-    source.mkdir(mode=0o700)
-    for name in ("library", "database"):
-        (source / name).mkdir(mode=0o700)
-    project = "immich-rehearsal-fixture-" + uuid.uuid4().hex[:10]
-    password = secrets.token_hex(24) + "-${IMMICH_TEST_UNSET!}-$literal-кириллица-'"
+def require(condition, message):
+    if not condition:
+        raise UpdaterError(message)
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind((LOCAL, 0))
+        return probe.getsockname()[1]
+
+
+def public_version(port):
+    with urllib.request.urlopen(
+        f"http://{LOCAL}:{port}/api/server/version", timeout=10
+    ) as response:
+        data = json.load(response)
+    return "v" + ".".join(str(data[k]) for k in ("major", "minor", "patch"))
+
+
+def install(source, installed, port, user):
+    """A stock installation: the official file plus the site's own .env."""
+    template = requests.get(
+        "https://raw.githubusercontent.com/immich-app/immich/"
+        + installed
+        + "/docker/docker-compose.yml",
+        timeout=30,
+    )
+    template.raise_for_status()
+    project = "immich-synthetic-" + uuid.uuid4().hex[:8]
+    text = template.text.replace("name: immich", "name: " + project, 1)
+    text = text.replace("container_name: ", "container_name: " + project + "-")
+    loopback = socket.gethostbyname(LOCAL)
+    text = text.replace("'2283:2283'", f"'{loopback}:{port}:2283'")
+    if user:
+        name = "    container_name: " + project + "-immich_server\n"
+        require(name in text, "Unexpected official server definition.")
+        text = text.replace(name, name + f'    user: "{user}:{user}"\n')
+        os.chown(source / "library", user, user)
+    path = source / "docker-compose.yml"
+    atomic_bytes(path, text.encode(), 0o644)
+    settings = {
+        "UPLOAD_LOCATION": source / "library",
+        "DB_DATA_LOCATION": source / "database",
+        "IMMICH_VERSION": installed,
+        "DB_PASSWORD": secrets.token_hex(16),
+        "DB_USERNAME": "postgres",
+        "DB_DATABASE_NAME": "immich",
+        "TZ": "Europe/Berlin",
+    }
     atomic_bytes(
-        source / ".synthetic-fixture",
-        b"Purpose-built test data only; no owner account or photo.\n",
+        source / ".env", "".join(f"{k}={v}\n" for k, v in settings.items()).encode()
     )
-    atomic_bytes(source / ".env", b"IMMICH_VERSION=v3.1.0\n")
-    network = {
-        "internal": True,
-        "driver_opts": {
-            "com.docker.network.bridge.gateway_mode_ipv4": "isolated",
-            "com.docker.network.bridge.gateway_mode_ipv6": "isolated",
-        },
+    return path
+
+
+def originals(source):
+    library = source / "library"
+    return {
+        str(p.relative_to(library)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in library.rglob("*.jpg")
+        if "thumbs" not in p.parts
     }
-    images = {
-        "immich-server": "ghcr.io/immich-app/immich-server:v3.1.0",
-        "immich-machine-learning": "ghcr.io/immich-app/immich-machine-learning:v3.1.0",
-        "database": "ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0",
-        "redis": "valkey/valkey:9",
-    }
-    config = {
-        "name": project,
-        "services": {},
-        "networks": {"isolated": network},
-        "volumes": {"model-cache": {}},
-    }
-    for name, image in images.items():
-        run(["docker", "pull", image], timeout=1800)
-        config["services"][name] = {
-            "image": image,
-            "networks": ["isolated"],
-            "restart": "no",
-            "mem_limit": "2g",
-        }
-        if cgroup_parent:
-            config["services"][name]["cgroup_parent"] = cgroup_parent
-    config["services"]["database"].update(
-        environment={
-            "POSTGRES_PASSWORD": password,
-            "POSTGRES_USER": "postgres",
-            "POSTGRES_DB": "immich",
-            "POSTGRES_INITDB_ARGS": "--data-checksums",
-        },
-        shm_size="128mb",
-        volumes=[
-            {
-                "type": "bind",
-                "source": str(source / "database"),
-                "target": "/var/lib/postgresql/data",
-            }
-        ],
-        healthcheck={
-            "test": ["CMD-SHELL", "pg_isready -U postgres -d immich"],
-            "interval": "3s",
-            "timeout": "3s",
-            "retries": 40,
-        },
-    )
-    config["services"]["immich-server"].update(
-        environment={
-            "DB_PASSWORD": password,
-            "DB_USERNAME": "postgres",
-            "DB_DATABASE_NAME": "immich",
-            "DB_HOSTNAME": "database",
-            "REDIS_HOSTNAME": "redis",
-            "IMMICH_MACHINE_LEARNING_URL": "http://immich-machine-learning:3003",
-        },
-        volumes=[
-            {"type": "bind", "source": str(source / "library"), "target": "/data"}
-        ],
-        depends_on=["database", "redis", "immich-machine-learning"],
-    )
-    config["services"]["immich-machine-learning"]["volumes"] = [
-        {"type": "volume", "source": "model-cache", "target": "/cache"}
-    ]
-    path = source / "compose.json"
-    atomic_bytes(path, compose_bytes(config))
+
+
+def acceptance(root, installed, selected, final_fault, user):
+    require(os.geteuid() == 0, "Root required.")
+    os.umask(0o077)  # as in the installed service
+    root = Path(root).resolve()
+    require(not root.exists(), "Use a fresh nonexistent lab root.")
+    source = root / "source"
+    for folder in (root, source, source / "library", source / "database"):
+        folder.mkdir()
+        folder.chmod(0o755)
+    atomic_bytes(source / ".synthetic-fixture", b"Purpose-built test data only.\n")
+    port = free_port()
+    path = install(source, installed, port, user)
     stack = Compose(path)
+    result = {"synthetic_fixture": True, "source": installed, "target": selected}
+    state = root / "state"
     try:
-        stack.call("up", "-d", "--wait", "--wait-timeout", "240", timeout=300)
-        # Model an established installation, not a DB captured halfway through its
-        # first-run geodata import. API health alone precedes worker readiness.
+        stack.call("pull", timeout=1800)
+        stack.call("up", "-d", "--wait", "database", timeout=300)
+        stack.call("up", "-d", timeout=300)
+        wait_server(stack, installed)
         wait_fixture_workers(stack)
         login = {
             "email": "synthetic-acceptance@example.invalid",
@@ -132,148 +120,142 @@ def acceptance(root, selected="v3.2.4", cgroup_parent=None):
             "name": "Synthetic acceptance",
         }
         signup = stack.api("/api/auth/admin-sign-up", method="POST", body=login)
-        if signup["status"] != 201:
-            raise UpdaterError("Actual fixture administrator registration failed.")
+        require(signup["status"] == 201, "Fixture registration failed.")
         private_json(
             source / "fixture-credentials.json",
             {**login, "userId": signup["data"]["id"]},
         )
         seed(path)
         before = invariants(stack, "postgres", "immich")
-        originals = {
-            str(p.relative_to(source / "library")): hashlib.sha256(
-                p.read_bytes()
-            ).hexdigest()
-            for p in (source / "library").rglob("*")
-            if p.is_file() and p.suffix == ".jpg"
-        }
-        candidate = candidate_config(path, selected, root / "candidates")
-        receipt = apply(path, candidate, selected, "v3.1.0", root / "updates")
-        if invariants(stack, "postgres", "immich") != before:
-            raise UpdaterError("Metadata changed.")
-        logged = stack.api(
-            "/api/auth/login",
-            method="POST",
-            body={"email": login["email"], "password": login["password"]},
-        )
-        if logged["status"] != 201:
-            raise UpdaterError("Old password login failed.")
-        backup = Path(receipt["backup"])
-        # Developer acceptance only: manually recover the synthetic single stack from its logical dump.
-        # Production does not execute this drill or any automatic downgrade.
-        stack.call("stop", "--timeout", "60", timeout=180)
-        if stack.call("ps", "--status", "running", "-q").strip():
-            raise UpdaterError("Synthetic stack did not stop before restore.")
-        os.rename(source / "database", source / "database-after-upgrade")
-        (source / "database").mkdir(mode=0o700)
-        oldstack = Compose(backup / "old-compose.json", project)
-        oldstack.call(
-            "up",
-            "-d",
-            "--no-deps",
-            "--wait",
-            "--wait-timeout",
-            "180",
-            "database",
-            timeout=240,
-        )
-        with (backup / "database.dump").open("rb") as archive:
-            oldstack.call(
-                "exec",
-                "-T",
-                "database",
-                "pg_restore",
-                "-U",
-                "postgres",
-                "-d",
-                "immich",
-                "--no-owner",
-                "--no-acl",
-                "--single-transaction",
-                "--exit-on-error",
-                stdin=archive,
-                timeout=600,
-            )
-        for item in receipt["configurations"]:
-            atomic_bytes(
-                Path(item["path"]), Path(item["saved"]).read_bytes(), item["mode"]
-            )
-        oldstack.call("up", "-d", "--wait", "--wait-timeout", "300", timeout=360)
-        healthy(oldstack, "v3.1.0")
-        if invariants(oldstack, "postgres", "immich") != before:
-            raise UpdaterError("Logical backup restored different metadata.")
+        photos = originals(source)
+        require(photos, "Fixture has no original photo.")
+        configuration = path.read_bytes()
 
-        # Exercise failed target startup/check handling on this same disposable source, not another clone.
-        def fault(active):
-            raise UpdaterError("Test-only failure after target migration.")
+        def unchanged(expected):
+            require(public_version(port) == expected, "Unexpected public version.")
+            active = Compose(path)
+            require(
+                invariants(active, "postgres", "immich") == before, "Metadata changed."
+            )
+            require(originals(source) == photos, "Synthetic original changed.")
+            answer = active.api(
+                "/api/auth/login",
+                method="POST",
+                body={k: login[k] for k in ("email", "password")},
+            )
+            require(answer["status"] == 201, "Existing password login failed.")
 
-        failed_state = root / "failed-updates"
+        candidate, plan = candidate_config(
+            path, selected, root / "candidates", installed
+        )
+        prepared = json.loads(Path(candidate).read_text())
+        result["database_plan"] = {k: plan[k] for k in ("from", "to")}
+        result["server_mounts"] = sorted(
+            m["target"] for m in prepared["services"]["immich-server"]["volumes"]
+        )
+        site = runtime_config(stack)
+        trials = root / "trials"
+
+        # 1. The real incident: the plain new image over an old cluster.
+        if plan["upgrade_image"]:
+            broken = {**copy.deepcopy(plan), "upgrade_image": None}
+            try:
+                run_trial(path, site, candidate, broken, selected, trials)
+            except TrialFailed as exc:
+                result["broken_trial"] = exc.reason
+            else:
+                raise UpdaterError("Broken release passed its trial.")
+            unchanged(installed)
+            require(path.read_bytes() == configuration, "Trial changed configuration.")
+
+        # 2. The real trial leaves nothing behind and production keeps serving.
+        result["trial_rows"] = run_trial(path, site, candidate, plan, selected, trials)
+        unchanged(installed)
+        label = "label=com.docker.compose.project=" + site["name"] + "-trial"
+        leftovers = run(["docker", "ps", "-aq", "--filter", label])
+        require(not leftovers.strip(), "Trial containers were left behind.")
+        require(not list(trials.glob("trial-*")), "Trial data was left behind.")
+
+        # 3. The switch fails after the database was already converted and migrated.
+        def fault(stage, active):
+            if stage == "checking":
+                raise UpdaterError("Test-only failure after migration.")
+
         try:
-            apply(path, candidate, selected, "v3.1.0", failed_state, failure_hook=fault)
-        except UpdaterError:
-            pass
+            apply(path, candidate, plan, selected, installed, state, failure_hook=fault)
+        except RolledBack:
+            result["rolled_back"] = True
         else:
             raise UpdaterError("Fault did not execute.")
-        pending = json.loads((failed_state / "simple-update.json").read_text())
-        if (
-            pending["phase"] != "needs_attention"
-            or not pending["backup_verified"]
-            or pending["automatic_downgrade"]
-        ):
-            raise UpdaterError(
-                "Failed update did not retain manual-attention evidence."
+        unchanged(installed)
+        require(path.read_bytes() == configuration, "Rollback lost the owner's file.")
+        number = Compose(path).sql("SHOW server_version_num;", "immich", "postgres")
+        require(int(number) // 10000 == plan["from"], "Rollback kept new PostgreSQL.")
+
+        # 4. The same release can then be installed for real.
+        def after_open(stage, active):
+            if final_fault and stage == "opened":
+                raise UpdaterError("Test-only failure after opening.")
+
+        try:
+            apply(
+                path,
+                candidate,
+                plan,
+                selected,
+                installed,
+                state,
+                failure_hook=after_open,
             )
-        for state_path in (failed_state, root / "changed-state-directory"):
+        except UpdaterError as exc:
+            if not final_fault or isinstance(exc, RolledBack):
+                raise
+            result["opened_release_was_not_rolled_back"] = True
             try:
-                preflight(path, state_path)
+                preflight(path, state)
             except NeedsAttention:
                 pass
             else:
-                raise UpdaterError(
-                    "Failed update was allowed to repeat via state-directory change."
+                raise UpdaterError("Interrupted update could be repeated.")
+        else:
+            require(not final_fault, "Final fault did not execute.")
+            require(
+                f"IMMICH_VERSION={selected}\n" in (source / ".env").read_text(),
+                "Version pin was not persisted.",
+            )
+            # The next daily run must accept what this one produced.
+            result["next_preflight"] = preflight(path, state)["runtime"]["version"]
+            again, next_plan = candidate_config(
+                path, selected, root / "candidates", selected
+            )
+            require(next_plan["from"] == next_plan["to"], "Major was not settled.")
+            require(
+                json.loads(Path(again).read_text()) == prepared,
+                "A repeated merge is not stable.",
+            )
+        unchanged(selected)
+        for mount in prepared["services"]["immich-server"]["volumes"]:
+            if mount["target"] != "/etc/localtime":
+                Compose(path).call(
+                    *("exec", "-T", "immich-server", "test", "-w", mount["target"])
                 )
-        healthy(
-            stack, selected
-        )  # Injected fault was a check failure, not an invented actual outage.
-        for name, digest in originals.items():
-            if (
-                hashlib.sha256((source / "library" / name).read_bytes()).hexdigest()
-                != digest
-            ):
-                raise UpdaterError("Synthetic original changed.")
-        result = {
-            "stage": "passed",
-            "profile": "single-stack-v1",
-            "synthetic_fixture": True,
-            "source": "v3.1.0",
-            "target": selected,
-            "actual_nonempty_upgrade": True,
-            "logical_database_backup_restore_verified": True,
-            "existing_password_login_verified": True,
-            "source_metadata_preserved": True,
-            "originals_preserved": True,
-            "version_pin_persisted": True,
-            "no_parallel_rehearsal": True,
-            "failed_update_retained_for_owner": True,
-            "failed_update_retry_blocked": True,
-            "automatic_downgrade": False,
-            "database_dump_bytes": (backup / "database.dump").stat().st_size,
-            "literal_database_settings_verified": True,
-            "runtime_data_mounts_verified": True,
-            "published_compose_private": path.stat().st_mode & 0o777 == 0o600,
-            "owner_production_accessed": False,
-        }
-        private_json(root / "simple-acceptance-receipt.json", result)
+        result["server_user"] = user
+        result["stage"] = "passed"
+        private_json(root / "receipt.json", result)
         print(json.dumps(result, sort_keys=True))
         return result
     finally:
-        stack.call("down", "--timeout", "30", timeout=90)
+        Compose(path).call(
+            "down", "--volumes", "--remove-orphans", "--timeout", "30", timeout=180
+        )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lab-root", required=True)
-    parser.add_argument("--target", default="v3.2.4")
-    parser.add_argument("--cgroup-parent")
+    parser.add_argument("--installed", default="v3.4.3")
+    parser.add_argument("--target", default="v4.0.1")
+    parser.add_argument("--final-fault", action="store_true")
+    parser.add_argument("--user", type=int, default=0)
     args = parser.parse_args()
-    acceptance(args.lab_root, args.target, args.cgroup_parent)
+    acceptance(args.lab_root, args.installed, args.target, args.final_fault, args.user)

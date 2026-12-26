@@ -313,7 +313,13 @@ class RuntimeImageTests(unittest.TestCase):
         stack.config.return_value = {
             "name": "fixture",
             "services": {
-                name: {"image": "mutable:" + name} for name in transaction.SERVICES
+                name: {"image": "mutable:" + name}
+                for name in (
+                    "immich-server",
+                    "immich-machine-learning",
+                    "database",
+                    "redis",
+                )
             },
         }
         stack.call.return_value = b"one two three four"
@@ -327,7 +333,12 @@ class RuntimeImageTests(unittest.TestCase):
                     }
                 },
             }
-            for name in transaction.SERVICES
+            for name in (
+                "immich-server",
+                "immich-machine-learning",
+                "database",
+                "redis",
+            )
         ]
         with patch("transaction.run", return_value=json.dumps(items).encode()) as run:
             result = transaction.running_pinned(stack)
@@ -337,7 +348,7 @@ class RuntimeImageTests(unittest.TestCase):
 
     def test_missing_old_service_provenance_blocks(self):
         stack = Mock()
-        stack.config.return_value = {"name": "fixture", "services": {}}
+        stack.config.return_value = {"name": "fixture", "services": {"redis": {}}}
         stack.call.return_value = b"one"
         with (
             patch("transaction.run", return_value=json.dumps([]).encode()),

@@ -42,6 +42,21 @@ class SingleStackTests(unittest.TestCase):
             "POSTGRES_USER": "postgres",
             "POSTGRES_DB": "immich",
         }
+        self.database = self.root / "database"
+        (self.database / "base").mkdir(parents=True)
+        (self.database / "PG_VERSION").write_text("14\n")
+        (self.database / "base" / "rows").write_text("old rows")
+        (self.database / "13.bak").mkdir()
+        (self.database / "13.bak" / "PG_VERSION").write_text("13\n")
+        self.config["services"]["database"]["volumes"] = [
+            {
+                "type": "bind",
+                "source": str(self.database),
+                "target": "/var/lib/postgresql/data",
+            }
+        ]
+        self.plan = {"from": 14, "to": 14, "upgrade_image": None}
+        self.started = []
         self.candidate = self.root / "candidate.json"
         self.candidate.write_text(json.dumps(self.config))
         self.stack = Mock()
@@ -53,7 +68,7 @@ class SingleStackTests(unittest.TestCase):
             "required_backup_free_bytes": simple.MIB,
             "available_bytes": 10 * simple.MIB,
             "source_mutations": False,
-            "parallel_rehearsal": False,
+            "trial_before_switch": True,
             "photo_copy_required": False,
             "runtime": {"version": "v3.1.0", "ping": True, "services_running": True},
         }
@@ -70,6 +85,10 @@ class SingleStackTests(unittest.TestCase):
         def healthy(stack, selected=None, expected_images=None, **kwargs):
             return {"version": selected or "v3.1.0", "ping": True}
 
+        def start(stack, major, selected, user, database, check):
+            self.started.append((major, selected))
+            return check()
+
         with (
             patch("simple_update.Compose", return_value=self.stack),
             patch("simple_update.runtime_config", return_value=self.config),
@@ -77,11 +96,16 @@ class SingleStackTests(unittest.TestCase):
             patch("simple_update.running_pinned", return_value=self.config),
             patch("simple_update.dump_database", side_effect=dump),
             patch("simple_update.healthy", side_effect=healthy),
+            patch("simple_update.start", side_effect=start),
+            patch("simple_update.trial.row_counts", return_value={"asset": 5}),
+            patch("simple_update.trial.save_logs"),
+            patch("simple_update.trial.upgrade_database"),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             return simple.apply(
                 self.path,
                 self.candidate,
+                self.plan,
                 "v3.2.4",
                 "v3.1.0",
                 self.state,
@@ -212,15 +236,98 @@ class SingleStackTests(unittest.TestCase):
                 },
             )
 
-    def test_interruption_keeps_application_marker_and_records_mutation_boundary(self):
-        with self.assertRaises(KeyboardInterrupt):
-            self.apply(fault=Mock(side_effect=KeyboardInterrupt()))
-        self.assertTrue((self.app / simple.APPLICATION_MARKER).exists())
-        state = json.loads((self.state / simple.JOURNAL).read_text())
-        self.assertTrue(state["diagnostic"]["mutation_started"])
-        self.assertEqual(state["phase"], "needs_attention")
+    def fail_at(self, stage, error=None):
+        def fault(reached, stack):
+            if reached == "backed_up":
+                return
+            # What a new release does to the files before anyone can upload.
+            (self.database / "base" / "rows").write_text("migrated rows")
+            (self.database / "new-file").write_text("new")
+            (self.database / "14.bak").mkdir(exist_ok=True)
+            if reached == stage:
+                raise error or UpdaterError("test-only failure")
+
+        return fault
+
+    def assert_old_state(self):
+        self.assertEqual(self.path.read_text(), "{}")
+        self.assertEqual((self.app / ".env").read_text(), "IMMICH_VERSION=v3.1.0\n")
+        self.assertEqual((self.database / "base" / "rows").read_text(), "old rows")
+        self.assertEqual(
+            sorted(p.name for p in self.database.iterdir()),
+            ["13.bak", "PG_VERSION", "base"],
+        )
+        self.assertEqual(self.started[-1], (14, "v3.1.0"))
+        self.assertFalse((self.app / simple.APPLICATION_MARKER).exists())
+        self.assertFalse((self.state / simple.JOURNAL).exists())
+
+    def test_failure_before_opening_restores_files_configuration_and_release(self):
+        self.path.chmod(0o644)
+        with self.assertRaises(simple.RolledBack):
+            self.apply(fault=self.fail_at("checking"))
+        self.assert_old_state()
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o644)
+        self.assertTrue(list(self.state.glob("db-backup-*/database.dump")))
+        self.assertFalse(list(self.state.glob("db-backup-*/database-files")))
+
+    def test_termination_before_opening_also_restores_the_old_release(self):
+        with self.assertRaises(simple.RolledBack):
+            self.apply(fault=self.fail_at("checking", KeyboardInterrupt()))
+        self.assert_old_state()
+
+    def test_failed_major_upgrade_restores_the_old_cluster(self):
+        self.plan = {"from": 14, "to": 19, "upgrade_image": "sha256:" + "b" * 64}
+        with self.assertRaises(simple.RolledBack):
+            self.apply(fault=self.fail_at("database_upgraded"))
+        self.assert_old_state()
+
+    def test_major_change_without_upgrade_image_never_stops(self):
+        self.plan = {"from": 14, "to": 19, "upgrade_image": None}
+        with self.assertRaises(UpdaterError):
+            self.apply()
+        self.stack.call.assert_not_called()
+
+    def test_failure_after_opening_never_restores_the_old_database(self):
+        with self.assertRaises(UpdaterError) as caught:
+            self.apply(fault=self.fail_at("opened"))
+        self.assertNotIsInstance(caught.exception, simple.RolledBack)
+        self.assertEqual((self.database / "base" / "rows").read_text(), "migrated rows")
+        journal = json.loads((self.state / simple.JOURNAL).read_text())
+        self.assertEqual(journal["phase"], "needs_attention")
+        self.assertTrue(list(self.state.glob("db-backup-*/database-files")))
         with self.assertRaises(simple.NeedsAttention):
             simple.preflight(self.path, self.root / "alternate")
+
+    def test_failed_rollback_keeps_every_copy_and_blocks_repeats(self):
+        with (
+            patch(
+                "simple_update.restore_database_files",
+                side_effect=UpdaterError("test-only"),
+            ),
+            self.assertRaises(UpdaterError) as caught,
+        ):
+            self.apply(fault=self.fail_at("checking"))
+        self.assertNotIsInstance(caught.exception, simple.RolledBack)
+        journal = json.loads((self.state / simple.JOURNAL).read_text())
+        self.assertEqual(journal["phase"], "needs_attention")
+        self.assertIn("rollback_diagnostic", journal)
+        self.assertTrue(list(self.state.glob("db-backup-*/database-files/PG_VERSION")))
+
+    def test_checks_run_with_every_entrance_closed(self):
+        self.config["services"]["immich-server"]["ports"] = [
+            {"target": 2283, "published": "2283"}
+        ]
+        self.config["services"]["immich-server"]["networks"] = {"proxy": None}
+        self.config["networks"] = {"proxy": {"external": True}}
+        gated = simple.gated_config(self.config)
+        self.assertNotIn("ports", gated["services"]["immich-server"])
+        self.assertEqual(
+            gated["services"]["immich-server"]["networks"], {"default": None}
+        )
+        with self.assertRaises(UpdaterError):
+            simple.gated_config(
+                {**self.config, "networks": {"default": {"external": True}}}
+            )
 
     def test_runtime_named_volume_identity_drift_is_denied(self):
         self.config["services"]["database"]["volumes"] = [
@@ -271,17 +378,6 @@ class SingleStackTests(unittest.TestCase):
             self.apply()
         self.stack.call.assert_not_called()
 
-    def test_failed_target_retains_backup_and_blocks_repeat_without_downgrade(self):
-        with self.assertRaises(UpdaterError):
-            self.apply(fault=Mock(side_effect=UpdaterError("test-only failed check")))
-        journal = json.loads((self.state / simple.JOURNAL).read_text())
-        self.assertEqual(journal["phase"], "needs_attention")
-        self.assertTrue(journal["backup_verified"])
-        self.assertFalse(journal["automatic_downgrade"])
-        with self.assertRaises(simple.NeedsAttention):
-            simple.preflight(self.path, self.state)
-        self.assertEqual((self.app / ".env").read_text(), "IMMICH_VERSION=v3.1.0\n")
-
     def test_failure_before_writer_stop_does_not_mutate_config(self):
         self.stack.call.side_effect = UpdaterError("test-only failed stop")
         with self.assertRaises(UpdaterError):
@@ -298,10 +394,10 @@ class SingleStackTests(unittest.TestCase):
         self.stack.call.assert_not_called()
 
     def test_capacity_is_database_only_with_no_media_walk(self):
-        with patch("simple_update.shutil.disk_usage", return_value=Mock(free=10**9)):
+        with patch("simple_update.shutil.disk_usage", return_value=Mock(free=10**10)):
             receipt = simple.backup_capacity(self.stack, self.state)
         self.assertEqual(
-            receipt["required_backup_free_bytes"], 2 * 1024 + 64 * simple.MIB
+            receipt["required_backup_free_bytes"], 4 * 1024 + 1024 * simple.MIB
         )
         self.assertFalse(receipt["photo_copy_required"])
 
@@ -360,12 +456,16 @@ class SingleStackTests(unittest.TestCase):
             logical: {"name": "synthetic-existing-redis-volume", "external": True}
         }
         self.candidate.write_text(json.dumps(self.config))
-        with patch(
-            "simple_update.run",
-            return_value=json.dumps(
-                [{"Mountpoint": str(self.root / "redis-volume")}]
-            ).encode(),
-        ):
+        real_run = simple.run
+
+        def run(command, **kwargs):
+            if command[0] == "docker":
+                return json.dumps(
+                    [{"Mountpoint": str(self.root / "redis-volume")}]
+                ).encode()
+            return real_run(command, **kwargs)
+
+        with patch("simple_update.run", side_effect=run):
             result = self.apply()
         checkpoint = json.loads(
             (Path(result["backup"]) / "old-compose.json").read_text()
@@ -466,12 +566,6 @@ class SingleStackTests(unittest.TestCase):
         with self.assertRaises(UpdaterError):
             self.apply()
         self.stack.call.assert_not_called()
-
-    def test_failed_update_blocks_a_different_state_directory(self):
-        with self.assertRaises(UpdaterError):
-            self.apply(fault=Mock(side_effect=UpdaterError("test-only failure")))
-        with self.assertRaises(simple.NeedsAttention):
-            simple.preflight(self.path, self.root / "other-state")
 
     def test_equal_or_older_target_is_denied(self):
         for target in ("v3.1.0", "v3.0.9"):
@@ -703,17 +797,12 @@ class ControllerTests(unittest.TestCase):
             ["--immich-dir", str(self.root), "--state-dir", str(self.root / "state")]
         )
 
-    def test_update_path_never_calls_ram_rehearsal_recovery_or_full_copy(self):
+    @contextlib.contextmanager
+    def controller(self, run_trial=None, apply=None):
         import builtins
 
         original_import = builtins.__import__
-        retired = {
-            "archive",
-            "rehearsal",
-            "resource_policy",
-            "sample_rehearsal",
-            "recovery_drill",
-        }
+        retired = {"archive", "rehearsal", "resource_policy", "sample_rehearsal"}
 
         def active_import(name, *args, **kwargs):
             if name.split(".")[0] in retired:
@@ -722,6 +811,7 @@ class ControllerTests(unittest.TestCase):
 
         gh = Mock()
         gh.pages.return_value = []
+        plan = {"from": 14, "to": 19, "upgrade_image": "sha256:" + "b" * 64}
         with (
             patch("immich_updater.GitHub", return_value=gh),
             patch("immich_updater.current_version", return_value=(3, 1, 0)),
@@ -730,25 +820,73 @@ class ControllerTests(unittest.TestCase):
                 "simple_update.preflight",
                 return_value={"runtime": {"version": "v3.1.0"}},
             ),
+            patch("simple_update.runtime_config", return_value={"name": "site"}),
             patch(
-                "transaction.candidate_config", return_value="candidate"
+                "transaction.candidate_config", return_value=("candidate", plan)
             ) as candidate,
-            patch("simple_update.apply") as apply,
+            patch("trial.run_trial", side_effect=run_trial) as trial,
+            patch("simple_update.apply", side_effect=apply) as switch,
             patch("builtins.__import__", side_effect=active_import),
             contextlib.redirect_stdout(io.StringIO()),
         ):
+            yield candidate, trial, switch
+
+    def quarantine(self):
+        return json.loads((self.root / "state" / "quarantine.json").read_text())
+
+    def test_switch_happens_only_after_a_passed_trial(self):
+        order = []
+        with self.controller(
+            run_trial=lambda *a: order.append("trial"),
+            apply=lambda *a: order.append("switch"),
+        ) as (candidate, _, _):
             self.assertEqual(updater.run(self.args), 0)
         candidate.assert_called_once_with(
-            self.root / "compose.yml", "v3.2.4", self.root / "state" / "candidates"
+            self.root / "compose.yml",
+            "v3.2.4",
+            self.root / "state" / "candidates",
+            "v3.1.0",
         )
-        apply.assert_called_once()
+        self.assertEqual(order, ["trial", "switch"])
+
+    def test_failed_trial_never_switches_and_is_retried_later(self):
+        from trial import TrialFailed
+
+        (self.root / "state").mkdir()
+        with self.controller(run_trial=TrialFailed("login")) as (_, _, switch):
+            with self.assertRaises(TrialFailed):
+                updater.run(self.args)
+        switch.assert_not_called()
+        entry = self.quarantine()["v3.2.4"]
+        self.assertEqual(entry["reason"], "login")
+        path = self.root / "state" / "quarantine.json"
+        until = updater.stamp(entry["until"])
+        self.assertIn(
+            "v3.2.4",
+            updater.active_quarantine(path, until - updater.timedelta(hours=1)),
+        )
+        self.assertEqual(updater.active_quarantine(path, until), {})
+
+    def test_lack_of_room_does_not_blame_the_release(self):
+        from trial import Deferred
+
+        with self.controller(run_trial=Deferred("memory")) as (_, _, switch):
+            with self.assertRaises(Deferred):
+                updater.run(self.args)
+        switch.assert_not_called()
+        self.assertFalse((self.root / "state" / "quarantine.json").exists())
+
+    def test_rolled_back_release_is_never_repeated(self):
+        (self.root / "state").mkdir()
+        with self.controller(apply=simple.RolledBack("test-only")):
+            with self.assertRaises(simple.RolledBack):
+                updater.run(self.args)
+        self.assertIsNone(self.quarantine()["v3.2.4"]["until"])
 
     def test_preflight_only_has_no_selection_pulls_or_update(self):
         self.args.preflight_only = True
         with (
-            patch(
-                "simple_update.preflight", return_value={"profile": "single-stack-v1"}
-            ),
+            patch("simple_update.preflight", return_value={"profile": simple.PROFILE}),
             patch("immich_updater.choose", side_effect=AssertionError("No selection")),
             patch(
                 "transaction.candidate_config", side_effect=AssertionError("No pulls")

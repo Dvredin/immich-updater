@@ -24,9 +24,9 @@ def good_receipt():
     return json.dumps(
         {
             "event": "preflight",
-            "profile": "single-stack-v1",
+            "profile": "trial-rollback-v2",
             "source_mutations": False,
-            "parallel_rehearsal": False,
+            "trial_before_switch": True,
             "photo_copy_required": False,
             "required_backup_free_bytes": 1024,
             "available_bytes": 2048,
@@ -64,7 +64,7 @@ class InstallerTests(unittest.TestCase):
             json.dumps(
                 {
                     "status": "prepared",
-                    "profile": "single-stack-v1",
+                    "profile": "trial-rollback-v2",
                     "revision": module.REVISION,
                     "app_dir": str(self.app),
                     "files": {
@@ -205,7 +205,7 @@ def call(*args,**kwargs):
     events.append(args)
     if '--preflight-only' in args:
         if args[0]!=str(m.DEST/'.venv/bin/python') or kwargs.get('cwd')!=str(m.DEST):raise RuntimeError('Wrong probe interpreter/cwd')
-        return subprocess.CompletedProcess(args,0,json.dumps({'event':'preflight','profile':'single-stack-v1','source_mutations':False,'parallel_rehearsal':False,'photo_copy_required':False,'required_backup_free_bytes':1024,'available_bytes':2048,'runtime':{'version':'v3.1.0','services_running':True,'ping':True}}),'')
+        return subprocess.CompletedProcess(args,0,json.dumps({'event':'preflight','profile':'trial-rollback-v2','source_mutations':False,'trial_before_switch':True,'photo_copy_required':False,'required_backup_free_bytes':1024,'available_bytes':2048,'runtime':{'version':'v3.1.0','services_running':True,'ping':True}}),'')
     if args[:2]==('systemctl','is-enabled'):return subprocess.CompletedProcess(args,0,'enabled\n','')
     return subprocess.CompletedProcess(args,0,'active\n','')
 with patch.object(m,'call',call),contextlib.redirect_stdout(io.StringIO()):m.activate()

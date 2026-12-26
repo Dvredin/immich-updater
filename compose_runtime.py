@@ -1,6 +1,6 @@
 """Docker Compose transport, literal settings and safe diagnostics for the active updater.
 
-No clone lifecycle, memory policy, migration rehearsal or recovery controller.
+The trial and the update share this transport; it owns no lifecycle policy itself.
 """
 
 from __future__ import annotations
@@ -15,6 +15,14 @@ from typing import Any
 
 class UpdaterError(RuntimeError):
     diagnostic: dict[str, Any] = {}
+
+
+class Unsupported(UpdaterError):
+    """A release change this updater refuses to guess about; nothing was stopped."""
+
+    def __init__(self, reason):
+        super().__init__("Unsupported release change: " + reason)
+        self.reason = reason
 
 
 NODE_HTTP = r"""
@@ -61,11 +69,13 @@ def command_failure(command, returncode, stderr):
     elif command[:2] == ["docker", "inspect"]:
         operation = "container_inspect"
     elif command[:2] == ["docker", "compose"]:
-        for verb in ("config", "ps", "stop", "up", "exec", "create", "down"):
+        for verb in ("config", "ps", "stop", "up", "exec", "create", "down", "rm"):
             if verb in command:
                 operation = "compose_" + verb
                 break
-        if "pg_dump" in command:
+        if "pg_basebackup" in command:
+            operation = "database_copy"
+        elif "pg_dump" in command:
             operation = "database_dump"
         elif "pg_restore" in command:
             operation = "database_archive_check"

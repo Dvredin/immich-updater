@@ -133,5 +133,58 @@ class MonitorTests(unittest.TestCase):
             thread.join(timeout=2)
 
 
+class SkippedUpdateTests(unittest.TestCase):
+    NOON = 1798286400  # 2026-12-26 13:00 in Berlin
+
+    def setUp(self):
+        self.state = {}
+        self.sender = Mock(return_value={"message_id": 5})
+
+    def check(self, found=("v4.0.1", "v4.0.2"), now=NOON, **kwargs):
+        self.find = Mock(return_value=found, **kwargs)
+        return monitor.check_update(
+            self.state,
+            self.find,
+            zone="Europe/Berlin",
+            sender=self.sender,
+            persist=Mock(),
+            now=now,
+        )
+
+    def test_skipped_release_is_reported_once_with_both_versions(self):
+        self.assertTrue(self.check())
+        self.find.assert_called_once_with("2026-12-26T09:35:00+01:00")
+        text = self.sender.call_args.args[0]
+        self.assertIn("v4.0.2", text)
+        self.assertIn("v4.0.1", text)
+        self.assertIsNone(self.check(now=self.NOON + 60))
+        self.find.assert_not_called()
+        self.check(now=self.NOON + 86400)
+        self.sender.assert_called_once()
+
+    def test_newer_release_is_a_new_event_and_up_to_date_is_silent(self):
+        self.check()
+        self.check(("v4.0.1", "v4.0.3"), now=self.NOON + 86400)
+        self.assertEqual(self.sender.call_count, 2)
+        self.check(("v4.0.3", None), now=self.NOON + 2 * 86400)
+        self.assertEqual(self.sender.call_count, 2)
+
+    def test_morning_and_outage_are_not_checked(self):
+        self.check(now=self.NOON - 7200)
+        self.find.assert_not_called()
+        self.state["failures"] = 1
+        self.check()
+        self.find.assert_not_called()
+
+    def test_failed_delivery_or_lookup_is_retried_without_a_storm(self):
+        self.sender.side_effect = RuntimeError("test-only")
+        self.check()
+        self.assertNotIn("update_day", self.state)
+        self.check(now=self.NOON + 60)
+        self.find.assert_not_called()
+        self.sender.side_effect = None
+        self.assertTrue(self.check(now=self.NOON + 1800))
+
+
 if __name__ == "__main__":
     unittest.main()

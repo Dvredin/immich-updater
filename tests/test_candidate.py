@@ -77,6 +77,7 @@ class CandidateTests(unittest.TestCase):
         }
         self.path.write_text(json.dumps(self.config))
         self.pulls = []
+        self.template = TEMPLATE
 
     def candidate(self):
         original = copy.deepcopy(self.config)
@@ -93,16 +94,18 @@ class CandidateTests(unittest.TestCase):
                 return b""
             raise AssertionError("No unplanned Docker operation: " + command[1])
 
-        response = Mock(content=TEMPLATE.encode())
+        response = Mock(content=self.template.encode())
+        plan = {"from": 14, "to": 14, "upgrade_image": None}
         with (
             patch("transaction.Compose", side_effect=compose),
             patch("simple_update.runtime_config", return_value=copy.deepcopy(original)),
             patch("transaction.run", side_effect=run),
             patch("transaction.pinned", side_effect=lambda cfg: cfg),
             patch("transaction.requests.get", return_value=response),
+            patch("transaction.database_plan", return_value=plan),
         ):
-            path = transaction.candidate_config(
-                self.path, "v3.2.4", self.root / "state"
+            path, _ = transaction.candidate_config(
+                self.path, "v3.2.4", self.root / "state", "v3.1.0"
             )
         return json.loads(path.read_text())
 
@@ -159,7 +162,8 @@ class CandidateTests(unittest.TestCase):
             ]
             self.config["volumes"][name] = {"name": "synthetic_" + name}
         result = self.candidate()
-        self.assertEqual(result["volumes"], self.config["volumes"])
+        for name, declared in self.config["volumes"].items():
+            self.assertEqual(result["volumes"][name], declared)
         for name in ("database", "immich-server"):
             self.assertEqual(
                 result["services"][name]["volumes"],
@@ -185,7 +189,10 @@ class CandidateTests(unittest.TestCase):
             result["services"]["redis"]["volumes"],
             self.config["services"]["redis"]["volumes"],
         )
-        self.assertEqual(result["volumes"], self.config["volumes"])
+        self.assertEqual(
+            result["volumes"]["immich-updater-redis-data"],
+            self.config["volumes"]["immich-updater-redis-data"],
+        )
 
     def test_loopback_port_mapping_is_preserved(self):
         self.require_parser()
